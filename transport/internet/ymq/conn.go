@@ -285,6 +285,17 @@ func (c *Conn) accept(body string) bool {
 // without counting; RST tears the conn down; PING is answered with a PONG;
 // PONG only refreshes the idle clock; everything else goes through the
 // offset state machine.
+//
+// Memory safety of the reorder buffer: an out-of-order frame is always
+// kept. A dropped frame would be a permanent hole — its queue message is
+// already deleted and the protocol has no retransmission — so capBytes is
+// the poller's pause threshold, never a drop limit: once pendingBytes
+// reaches the cap the poller stops calling ReceiveMessage, and while it is
+// paused only the batches its receive loops already fetched (at most 2 ×
+// 10 frames) can still arrive and be appended. Pending therefore stays
+// bounded at cap + in-flight; a conn whose missing frames sit behind the
+// pause point cannot recover and is torn down by the gap timer instead of
+// hanging or growing without bound.
 func (c *Conn) enqueue(f *Frame) {
 	if f == nil {
 		return
@@ -367,8 +378,10 @@ func (c *Conn) handleDataLocked(f *Frame) (fire []func()) {
 		if off == c.nextOff {
 			c.deliverLocked(payload)
 		} else {
-			// Out of order. A hole past the reorder cap pauses the poller
-			// once; the frame stays pending while the byte cap allows it.
+			// Out of order. The frame is kept whatever the buffer holds: a
+			// dropped frame is a permanent hole, the queue message is gone
+			// and nothing retransmits. The cap only pauses the poller (see
+			// enqueue for the bound that makes this safe).
 			if off > c.nextOff+uint64(c.capBytes) {
 				if fn := c.pauseLocked(); fn != nil {
 					fire = append(fire, fn)
@@ -378,13 +391,12 @@ func (c *Conn) handleDataLocked(f *Frame) (fire []func()) {
 				if fn := c.pauseLocked(); fn != nil {
 					fire = append(fire, fn)
 				}
-			} else {
-				// Copy before the poller deletes the queue message.
-				data := make([]byte, len(payload))
-				copy(data, payload)
-				c.pending[off] = &pendingSeg{data: data, at: c.currentTime()}
-				c.pendingBytes += len(data)
 			}
+			// Copy before the poller deletes the queue message.
+			data := make([]byte, len(payload))
+			copy(data, payload)
+			c.pending[off] = &pendingSeg{data: data, at: c.currentTime()}
+			c.pendingBytes += len(data)
 		}
 	}
 

@@ -8,7 +8,9 @@ package ymq
 import (
 	"context"
 	"net"
+	"sort"
 	"sync"
+	"time"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/errors"
@@ -19,6 +21,30 @@ import (
 func init() {
 	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
 	common.Must(internet.RegisterTransportListener(protocolName, Serve))
+}
+
+// synGrace is how long the listener holds the pre-SYN frames of one conn
+// id. The client sends SYN and the stream's first data frames as separate
+// queue messages and the queue does not promise their order, so the hub
+// can see data of a brand-new conn first; holding it for the grace turns
+// that race from a lost stream head (a TLS ClientHello) into a delayed
+// delivery. It also bounds the hold's wait and memory: frames nobody
+// claims within the grace are dropped.
+const synGrace = 3 * time.Second
+
+// synGraceTimeout defaults to synGrace; a var so tests run the grace in
+// milliseconds, like synAckTimeout.
+var synGraceTimeout = synGrace
+
+// preSynBuffer holds one conn id's frames that arrived before its SYN,
+// with their total payload bytes and the grace timer. grace snapshots
+// synGraceTimeout at hold time: the timer goroutine must not read the
+// package var after the test that shrank it has restored it.
+type preSynBuffer struct {
+	frames []*Frame
+	bytes  int
+	grace  time.Duration
+	timer  *time.Timer
 }
 
 // Listener holds the server side of the queue pair: the poller of the UP
@@ -35,9 +61,13 @@ type Listener struct {
 	logCtx  context.Context
 	addr    net.Addr
 
-	mu     sync.Mutex
-	conns  map[[16]byte]*Conn
-	closed bool
+	mu    sync.Mutex
+	conns map[[16]byte]*Conn
+	// pending holds the pre-SYN frames per conn id. It is guarded by mu
+	// together with conns: both receive loops claim unclaimed frames
+	// through open, so one mutex decides who owns an id.
+	pending map[[16]byte]*preSynBuffer
+	closed  bool
 }
 
 // Serve accepts streams over the queue pair of the stream settings.
@@ -79,28 +109,49 @@ func Serve(ctx context.Context, address xnet.Address, port xnet.Port, streamSett
 		logCtx:  ctx,
 		addr:    addr,
 		conns:   make(map[[16]byte]*Conn),
+		pending: make(map[[16]byte]*preSynBuffer),
 	}
 	l.poller = getPoller(key, client, queues.Up, cfg, DirClientToServer, l.open, ctx)
 	return l, nil
 }
 
-// open claims a frame no sink wanted. Only a SYN opens a server conn;
-// anything else for an unknown conn id is dropped, and the poller deletes
-// it.
+// open claims a frame no sink wanted. The poller only routes the queue's
+// own direction here (wrong-direction frames are deleted before the
+// lookup). A SYN opens a server conn and feeds it the id's held pre-SYN
+// frames; a data or FIN frame of a conn whose SYN has not been processed
+// yet is held for synGraceTimeout; a control frame of an unknown conn has
+// nobody to serve and is dropped. The poller deletes every message after
+// the claim either way: the hub owns the frame from here on.
 func (l *Listener) open(f *Frame, body string) bool {
-	if !f.SYN || f.Dir != DirClientToServer {
-		errors.LogDebug(l.logCtx, "ymq: dropped a non-SYN frame for unknown conn ", connIDTag(f.ConnID))
+	if f.SYN {
+		return l.openSyn(f)
+	}
+	if f.RST || f.PING || f.PONG {
+		errors.LogDebug(l.logCtx, "ymq: dropped a control frame for unknown conn ", connIDTag(f.ConnID))
 		return false
+	}
+	return l.holdPreSyn(f)
+}
+
+// openSyn consumes the id's held pre-SYN frames, if any, and opens the
+// server conn. The listener mutex covers both the conn table and the
+// pending map, so the two receive loops agree on who owns an id; enqueue
+// and the SYN-ACK send run after the mutex is released, they are safe on
+// their own.
+func (l *Listener) openSyn(f *Frame) bool {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return false
+	}
+	held := l.pending[f.ConnID]
+	delete(l.pending, f.ConnID)
+	if held != nil {
+		held.timer.Stop()
 	}
 	conn := NewConn(l.ctx, f.ConnID, DirServerToClient, l.cfg, queueSender(l.client, l.queues.Down), l.logCtx)
 	sink := &connSink{p: l.poller, conn: conn}
 	conn.SetPauseCallbacks(sink.onPause, sink.onResume)
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		conn.teardown(errors.New("ymq: listener is closed"))
-		return false
-	}
 	if !l.poller.register(f.ConnID, sink) {
 		// A conn with this id is already tracked: the second SYN of a
 		// batch raced ahead of the register, the poller routes to the
@@ -119,15 +170,81 @@ func (l *Listener) open(f *Frame, body string) bool {
 		errors.LogWarningInner(l.logCtx, err, "ymq: failed to send SYN-ACK to conn ", conn.tag())
 	}
 	// A SYN may carry the stream's first payload; the conn ignores the SYN
-	// bit itself.
-	conn.enqueue(f)
-
+	// bit itself. The handler gets the conn before the payload goes in:
+	// feeding blocks on the conn's bounded read pipe while the application
+	// is not reading, and that must not delay its view of the conn.
 	go func() {
 		<-conn.Done()
 		l.drop(f.ConnID)
 	}()
 	l.addConn(conn)
+	conn.enqueue(f)
+	if held != nil {
+		// The held frames hit the hub before the SYN but carry arbitrary
+		// offsets; the conn's reorder buffer puts them in stream order.
+		frames := held.frames
+		sort.SliceStable(frames, func(i, j int) bool { return frames[i].Off < frames[j].Off })
+		for _, hf := range frames {
+			conn.enqueue(hf)
+		}
+	}
 	return true
+}
+
+// holdPreSyn buffers one pre-SYN frame of a conn id, bounded by the conn's
+// reorder cap in bytes: when the buffer is full the NEW frame is dropped
+// with a warning and the held ones stay. The grace timer drops the whole
+// buffer when no SYN arrives in time. A frame whose conn already exists
+// goes straight to it: the SYN opened the conn between the poller's sink
+// lookup and this claim, and holding would strand the frame until the
+// grace expires.
+func (l *Listener) holdPreSyn(f *Frame) bool {
+	l.mu.Lock()
+	if conn := l.conns[f.ConnID]; conn != nil {
+		l.mu.Unlock()
+		conn.enqueue(f)
+		return true
+	}
+	if l.closed {
+		l.mu.Unlock()
+		return false
+	}
+	capBytes := int(l.cfg.GetReorderCapBytesOrDefault())
+	buf := l.pending[f.ConnID]
+	if buf == nil {
+		buf = &preSynBuffer{grace: synGraceTimeout}
+		l.pending[f.ConnID] = buf
+		buf.timer = time.AfterFunc(buf.grace, func() { l.expirePreSyn(f.ConnID) })
+	}
+	held := buf.bytes
+	if held+len(f.Payload) > capBytes {
+		l.mu.Unlock()
+		errors.LogWarning(l.logCtx, "ymq: dropped a pre-SYN frame of conn ", connIDTag(f.ConnID),
+			": the grace buffer holds ", held, " bytes, over the reorder cap ", capBytes)
+		return true
+	}
+	buf.frames = append(buf.frames, f)
+	buf.bytes += len(f.Payload)
+	l.mu.Unlock()
+	return true
+}
+
+// expirePreSyn drops the held frames of one conn id whose SYN never came.
+// The entry is gone when the SYN consumed it first or the listener closed:
+// then there is nothing left to report.
+func (l *Listener) expirePreSyn(id [16]byte) {
+	l.mu.Lock()
+	buf, ok := l.pending[id]
+	if !ok {
+		l.mu.Unlock()
+		return
+	}
+	delete(l.pending, id)
+	count := len(buf.frames)
+	grace := buf.grace
+	l.mu.Unlock()
+	errors.LogWarning(l.logCtx, "ymq: dropped ", count,
+		" pre-SYN frame(s) of conn ", connIDTag(id), ": no SYN within ", grace)
 }
 
 // drop forgets a conn whose grace period ended.
@@ -163,7 +280,16 @@ func (l *Listener) Close() error {
 		conns = append(conns, conn)
 	}
 	l.conns = make(map[[16]byte]*Conn)
+	heldFrames := 0
+	for id, buf := range l.pending {
+		buf.timer.Stop()
+		heldFrames += len(buf.frames)
+		delete(l.pending, id)
+	}
 	l.mu.Unlock()
+	if heldFrames > 0 {
+		errors.LogDebug(l.logCtx, "ymq: listener closed with ", heldFrames, " held pre-SYN frame(s) dropped")
+	}
 
 	for i, conn := range conns {
 		sendRSTServer(l.ctx, l.client, l.queues.Down, ids[i])

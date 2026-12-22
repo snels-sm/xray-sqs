@@ -460,6 +460,63 @@ func TestServeSynPayloadDelivered(t *testing.T) {
 	listener.Close()
 }
 
+// TestServeDataBeforeSyn is the pre-SYN race scenario: the client's first
+// data frames travel as their own queue messages and the queue delivers
+// them to the hub before the SYN of the same conn (the client conn here
+// writes the payload before the SYN is sent, which is exactly the message
+// order a scrambled queue can produce). The hub must hold the pre-SYN
+// frames and feed them to the conn the SYN opens: dropping them loses the
+// stream's head forever — for a proxied connection that is the TLS
+// ClientHello — and the conn dies on the gap timer.
+func TestServeDataBeforeSyn(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	serverConns := make(chan stat.Connection, 4)
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+
+	id := testID(21)
+	payload := payloadOf(t, 3*4096, 0x5A)
+	conn := NewConn(context.Background(), id, DirClientToServer, cfg, func(ctx context.Context, bodies []string) error {
+		return fake.SendMessageBatch(ctx, cfg.Up, bodies)
+	}, context.Background())
+	t.Cleanup(func() { conn.Close() })
+
+	// The payload goes out first; the SYN only once the queue holds every
+	// data frame, so the poller sees them ahead of it.
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	waitUntil(t, "the three data frames on the up queue", func() bool {
+		return len(fake.Bodies(cfg.Up)) == 3
+	})
+	if err := sendSYN(context.Background(), fake, cfg.Up, id); err != nil {
+		t.Fatalf("sendSYN: %v", err)
+	}
+	waitUntil(t, "the poller to take the data frames and the SYN", func() bool {
+		return len(fake.Bodies(cfg.Up)) == 0
+	})
+
+	sconn := waitConn(t, serverConns).(*Conn)
+	got := readN(t, sconn, len(payload), 3*time.Second)
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("the conn's first bytes differ from the held payload: got %d bytes", len(got))
+	}
+	waitUntil(t, "SYN-ACK on the down queue", func() bool {
+		for _, body := range fake.Bodies(cfg.Down) {
+			f, err := Decode(body)
+			if err == nil && f.SYN && f.Dir == DirServerToClient && f.ConnID == id {
+				return true
+			}
+		}
+		return false
+	})
+}
+
 // TestPollerBackoff fails a receive through the fake's hook and expects
 // the backoff count to grow and then reset after the error is cleared.
 func TestPollerBackoff(t *testing.T) {
@@ -863,5 +920,231 @@ func TestRegistration(t *testing.T) {
 	listener.Close()
 	if registryLen() != 0 {
 		t.Fatalf("the registry holds %d pollers after close", registryLen())
+	}
+}
+
+// pendingIDs counts the listener's pre-SYN holds.
+func pendingIDs(l *Listener) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.pending)
+}
+
+// pendingSnapshot copies one conn id's held frames and byte count, so the
+// test reads a consistent snapshot while the poller keeps appending.
+func pendingSnapshot(l *Listener, id [16]byte) ([]*Frame, int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	buf := l.pending[id]
+	if buf == nil {
+		return nil, 0
+	}
+	return append([]*Frame(nil), buf.frames...), buf.bytes
+}
+
+// TestServePreSynDeliveredInOffsetOrder holds frames that reach the hub in
+// decreasing offset order and expects the conn the SYN opens to deliver
+// them in stream order, byte-identical.
+func TestServePreSynDeliveredInOffsetOrder(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	serverConns := make(chan stat.Connection, 4)
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+
+	id := testID(23)
+	payloads := [][]byte{payloadOf(t, 4096, 0x01), payloadOf(t, 4096, 0x02), payloadOf(t, 4096, 0x03)}
+	// Offsets 8192, 4096, 0: the reverse of stream order.
+	for i := 2; i >= 0; i-- {
+		body, err := Encode(dataFrame(id, DirClientToServer, uint64(i)*4096, payloads[i]))
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		if err := fake.SendMessage(context.Background(), cfg.Up, body); err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+	}
+	l := listener.(*Listener)
+	waitUntil(t, "the three frames to be held", func() bool {
+		frames, _ := pendingSnapshot(l, id)
+		return len(frames) == 3
+	})
+
+	syn, err := Encode(&Frame{SYN: true, Dir: DirClientToServer, ConnID: id, Off: 0})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if err := fake.SendMessage(context.Background(), cfg.Up, syn); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	sconn := waitConn(t, serverConns).(*Conn)
+	want := append(append(append([]byte{}, payloads[0]...), payloads[1]...), payloads[2]...)
+	if got := readN(t, sconn, len(want), 3*time.Second); !bytes.Equal(got, want) {
+		t.Fatalf("the held frames arrived out of stream order")
+	}
+	waitUntil(t, "the pending entry consumed by the SYN", func() bool { return pendingIDs(l) == 0 })
+}
+
+// TestServePreSynGraceExpires holds frames whose SYN never arrives: after
+// the grace the hold empties, no conn is opened, and the listener closes
+// without leaking a goroutine.
+func TestServePreSynGraceExpires(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	baseline := runtime.NumGoroutine()
+	serverConns := make(chan stat.Connection, 4)
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	l := listener.(*Listener)
+	oldGrace := synGraceTimeout
+	synGraceTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { synGraceTimeout = oldGrace; listener.Close() })
+
+	id := testID(24)
+	for i := range 2 {
+		body, err := Encode(dataFrame(id, DirClientToServer, uint64(i)*4096, payloadOf(t, 4096, byte(i))))
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		if err := fake.SendMessage(context.Background(), cfg.Up, body); err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+	}
+	waitUntil(t, "the frames to be held", func() bool {
+		frames, _ := pendingSnapshot(l, id)
+		return len(frames) == 2
+	})
+	waitUntil(t, "the grace to expire and the hold to empty", func() bool {
+		return pendingIDs(l) == 0
+	})
+	select {
+	case c := <-serverConns:
+		t.Fatalf("a conn was opened without a SYN: %v", c)
+	default:
+	}
+	waitUntil(t, "the queue drained of the claimed frames", func() bool {
+		return len(fake.Bodies(cfg.Up)) == 0
+	})
+
+	listener.Close()
+	waitUntil(t, "the goroutines to settle after close", func() bool {
+		return runtime.NumGoroutine() <= baseline+1
+	})
+}
+
+// TestServePreSynBoundKeepsHeldDropsNew fills the grace buffer to the
+// conn's reorder cap and expects the next frame to be dropped with the
+// held ones untouched, and listener.Close to empty the hold.
+func TestServePreSynBoundKeepsHeldDropsNew(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig() // ReorderCapBytes 65536
+	serverConns := make(chan stat.Connection, 4)
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	l := listener.(*Listener)
+	oldGrace := synGraceTimeout
+	synGraceTimeout = 5 * time.Second
+	t.Cleanup(func() { synGraceTimeout = oldGrace; listener.Close() })
+
+	id := testID(25)
+	// 17 frames of 4 KiB: 16 fill the 64 KiB cap exactly, the 17th is over.
+	for i := range 17 {
+		body, err := Encode(dataFrame(id, DirClientToServer, uint64(i)*4096, payloadOf(t, 4096, byte(i))))
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		if err := fake.SendMessage(context.Background(), cfg.Up, body); err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+	}
+	waitUntil(t, "all seventeen frames claimed", func() bool {
+		return len(fake.Bodies(cfg.Up)) == 0
+	})
+	frames, bytes := pendingSnapshot(l, id)
+	if len(frames) != 16 || bytes != 16*4096 {
+		t.Fatalf("grace buffer holds %d frames / %d bytes, want 16 / %d", len(frames), bytes, 16*4096)
+	}
+	select {
+	case c := <-serverConns:
+		t.Fatalf("a conn was opened without a SYN: %v", c)
+	default:
+	}
+
+	if err := listener.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	waitUntil(t, "the hold to empty on close", func() bool { return pendingIDs(l) == 0 })
+}
+
+// TestServePreSynSynAndExpiryRace fires the SYN path and the grace expiry
+// at the same conn id concurrently: whichever side wins, the hold must end
+// up empty and the SYN open exactly one conn, without a data race (run
+// under -race).
+func TestServePreSynSynAndExpiryRace(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	serverConns := make(chan stat.Connection, 64)
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	l := listener.(*Listener)
+	oldGrace := synGraceTimeout
+	synGraceTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { synGraceTimeout = oldGrace; listener.Close() })
+
+	for i := range 24 {
+		id := testID(byte(40 + i))
+		body, err := Encode(dataFrame(id, DirClientToServer, 0, payloadOf(t, 16, 1)))
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		if err := fake.SendMessage(context.Background(), cfg.Up, body); err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+		waitUntil(t, "the frame to be held", func() bool {
+			frames, _ := pendingSnapshot(l, id)
+			return len(frames) == 1
+		})
+		syn, err := Encode(&Frame{SYN: true, Dir: DirClientToServer, ConnID: id, Off: 0})
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		synFrame, err := Decode(syn)
+		if err != nil {
+			t.Fatalf("Decode: %v", err)
+		}
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			l.expirePreSyn(id)
+		}()
+		go func() {
+			defer wg.Done()
+			l.openSyn(synFrame)
+		}()
+		wg.Wait()
+		if left := pendingIDs(l); left != 0 {
+			t.Fatalf("pending entry survived the SYN/expiry race: %d", left)
+		}
+		select {
+		case c := <-serverConns:
+			c.Close()
+		default:
+			t.Fatalf("iteration %d: the SYN did not open a conn", i)
+		}
 	}
 }
