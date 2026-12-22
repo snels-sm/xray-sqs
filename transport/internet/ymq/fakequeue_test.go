@@ -49,6 +49,19 @@ type FakeQueue struct {
 	FailNextSend  error
 	OnSend        func(queueURL, body string)
 
+	// MaxBatchBytes, when positive, is the cumulative body-byte limit of one
+	// SendMessageBatch call, enforced the way the service enforces its size
+	// cap: an over-limit batch fails with the service's BatchRequestTooLong
+	// error and nothing is enqueued. 0 turns enforcement off. The largest
+	// batch seen is recorded either way (MaxBatchSizeSeen). Conn-level tests
+	// drive the fake directly and leave this unset: coalescing several full
+	// segments into one call is legal for the fake, since in production the
+	// sqsQueue adapter chunks such a call by bytes before the service sees
+	// it.
+	MaxBatchBytes int
+
+	maxBatchSizeSeen int
+
 	// FailNextReceive is consumed by the next ReceiveMessage call, whether
 	// or not the queue had messages.
 	FailNextReceive error
@@ -75,6 +88,14 @@ func (f *FakeQueue) Bodies(queueURL string) []string {
 		}
 	}
 	return out
+}
+
+// MaxBatchSizeSeen returns the largest cumulative body size of a single
+// SendMessageBatch call, whether the fake accepted or rejected it.
+func (f *FakeQueue) MaxBatchSizeSeen() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.maxBatchSizeSeen
 }
 
 // SendMessage implements QueueClient.
@@ -105,12 +126,25 @@ func (f *FakeQueue) SendMessage(ctx context.Context, queueURL, body string) erro
 	return fail
 }
 
-// SendMessageBatch implements QueueClient.
+// SendMessageBatch implements QueueClient. It enforces the service's
+// per-batch size cap when MaxBatchBytes is set, rejecting like the real
+// queue before touching any hook or queue state.
 func (f *FakeQueue) SendMessageBatch(ctx context.Context, queueURL string, bodies []string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	f.mu.Lock()
+	total := 0
+	for _, body := range bodies {
+		total += len(body)
+	}
+	if total > f.maxBatchSizeSeen {
+		f.maxBatchSizeSeen = total
+	}
+	if f.MaxBatchBytes > 0 && total > f.MaxBatchBytes {
+		f.mu.Unlock()
+		return fmt.Errorf("BatchRequestTooLong: the batch bodies total %d bytes, over the %d-byte limit", total, f.MaxBatchBytes)
+	}
 	if perm := f.ReorderNext; perm != nil && !isPermutation(perm, len(bodies)) {
 		f.mu.Unlock()
 		return fmt.Errorf("ReorderNext %v is not a permutation of %d entries", perm, len(bodies))

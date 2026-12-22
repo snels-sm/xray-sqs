@@ -38,6 +38,18 @@ const (
 
 	// sqsBatchMaxEntries is the entry limit of an SQS batch call.
 	sqsBatchMaxEntries = 10
+	// sqsBatchMaxBytes caps the cumulative body bytes of one batch call.
+	// The batch total shares the queue's per-message cap: the queue rejects
+	// a batch whose bodies sum past MaximumMessageSize with
+	// BatchRequestTooLong ("The length of all the messages put together is
+	// more than the limit", AWS SendMessageBatch — AWS documents individual
+	// and total size as one shared limit). Yandex Message Queue caps
+	// MaximumMessageSize at 262144 bytes (default 262144; the deployed pair
+	// reports 262144), so that is the limit that governs this transport.
+	// 240 KiB of bodies leaves ≥16 KiB for the per-entry JSON overhead of a
+	// full batch. A transport frame is at most 196608 bytes before base64,
+	// 262144 after, so one body alone always fits the message cap.
+	sqsBatchMaxBytes = 245760
 	// A batch entry the service reports as failed is retried this many times
 	// before the batch fails.
 	sqsBatchSendRetries = 2
@@ -82,9 +94,10 @@ type Message struct {
 // admin interface on top of the same client; this interface is messaging only.
 type QueueClient interface {
 	SendMessage(ctx context.Context, queueURL, body string) error
-	// SendMessageBatch sends the bodies in SQS batch calls of at most 10,
-	// retrying the entries the service reports as failed; it errors only when
-	// an entry still fails after the retries.
+	// SendMessageBatch sends the bodies in SQS batch calls of at most 10
+	// entries and sqsBatchMaxBytes body bytes, retrying the entries the
+	// service reports as failed; it errors only when an entry still fails
+	// after the retries.
 	SendMessageBatch(ctx context.Context, queueURL string, bodies []string) error
 	// ReceiveMessage long-polls: the service holds the request up to
 	// waitTimeSeconds. Received messages stay invisible to other receives for
@@ -157,17 +170,31 @@ func (q *sqsQueue) SendMessage(ctx context.Context, queueURL, body string) error
 }
 
 func (q *sqsQueue) SendMessageBatch(ctx context.Context, queueURL string, bodies []string) error {
-	for start := 0; start < len(bodies); start += sqsBatchMaxEntries {
-		end := min(start+sqsBatchMaxEntries, len(bodies))
+	for start := 0; start < len(bodies); {
+		total := 0
+		end := start
+		for end < len(bodies) && end-start < sqsBatchMaxEntries && total+len(bodies[end]) <= sqsBatchMaxBytes {
+			total += len(bodies[end])
+			end++
+		}
+		if end == start {
+			// One body over the byte cap still goes alone: bodies are
+			// frames of at most 262144 base64 bytes, inside the service's
+			// per-message limit.
+			end = start + 1
+		}
 		if err := q.sendBatch(ctx, queueURL, bodies[start:end]); err != nil {
 			return err
 		}
+		start = end
 	}
 	return nil
 }
 
-// sendBatch sends one batch of at most 10 bodies, retrying the entries the
-// service reports as failed, and errors only when an entry still fails.
+// sendBatch sends one batch of at most 10 bodies and sqsBatchMaxBytes body
+// bytes, retrying the entries the service reports as failed, and errors only
+// when an entry still fails. A retry re-sends a subset of the batch's own
+// entries, so it stays inside both limits.
 func (q *sqsQueue) sendBatch(ctx context.Context, queueURL string, bodies []string) error {
 	entries := make([]types.SendMessageBatchRequestEntry, len(bodies))
 	for i, body := range bodies {

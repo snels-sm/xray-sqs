@@ -2,11 +2,25 @@ package ymq
 
 import (
 	"context"
+	"crypto/md5"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/sqs"
 )
 
 func TestClient(t *testing.T) {
@@ -357,6 +371,199 @@ func TestFakeQueue(t *testing.T) {
 			t.Error("DeleteMessageBatch on a cancelled context succeeded, want an error")
 		}
 	})
+}
+
+// fakeSqsBridge stands in for the SQS-compatible service on the wire: it
+// speaks enough of the JSON protocol (the pattern of provision_test.go) for
+// the SDK client to drive a FakeQueue, so a test exercises the real
+// SendMessageBatch chunking of sqsQueue with the fake behind the transport.
+// A batch the fake rejects comes back as the modeled BatchRequestTooLong
+// error, the code the service returns for a batch whose bodies pass the
+// queue's size limit. observe, when not nil, sees every wire batch with its
+// entry count and cumulative body bytes, accepted or rejected.
+func fakeSqsBridge(t *testing.T, f *FakeQueue, observe func(entries, bytes int)) *sqsQueue {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+		if !strings.HasSuffix(r.Header.Get("X-Amz-Target"), ".SendMessageBatch") {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"__type":"com.amazonaws.sqs#UnsupportedOperation"}`))
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var in struct {
+			QueueUrl string `json:"QueueUrl"`
+			Entries  []struct {
+				Id          string `json:"Id"`
+				MessageBody string `json:"MessageBody"`
+			} `json:"Entries"`
+		}
+		if err := json.Unmarshal(body, &in); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"__type":"com.amazonaws.sqs#InvalidParameterValue"}`))
+			return
+		}
+		bodies := make([]string, len(in.Entries))
+		total := 0
+		for i, e := range in.Entries {
+			bodies[i] = e.MessageBody
+			total += len(e.MessageBody)
+		}
+		if observe != nil {
+			observe(len(in.Entries), total)
+		}
+		if err := f.SendMessageBatch(r.Context(), in.QueueUrl, bodies); err != nil {
+			w.Header().Set("X-Amzn-Query-Error", "AWS.SimpleQueueService.BatchRequestTooLong;Sender")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprintf(w, `{"__type":"com.amazonaws.sqs#BatchRequestTooLong","message":%q}`, err.Error())
+			return
+		}
+		successful := make([]map[string]string, len(in.Entries))
+		for i, e := range in.Entries {
+			sum := md5.Sum([]byte(e.MessageBody))
+			successful[i] = map[string]string{"Id": e.Id, "MD5OfMessageBody": hex.EncodeToString(sum[:])}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"Successful": successful})
+	}))
+	t.Cleanup(srv.Close)
+	return &sqsQueue{
+		client: sqs.New(sqs.Options{
+			Region:       DefaultRegion,
+			BaseEndpoint: aws.String(srv.URL),
+			Credentials:  credentials.NewStaticCredentialsProvider("ak", "sk", ""),
+			HTTPClient:   srv.Client(),
+		}),
+		httpClient: srv.Client(),
+	}
+}
+
+// TestBatchCumulativeCap pushes 20 bodies of 64 KiB of crypto/rand through
+// the real SendMessageBatch chunking with the fake service behind the wire.
+// The bodies are base64 like every body this transport puts on the wire
+// (frame.Encode), which also keeps them byte-exact across the bridge's JSON.
+//
+// Limit semantics relied on: a queue's MaximumMessageSize caps one message
+// at 262144 bytes (Yandex Message Queue: the attribute accepts 1024..262144,
+// default 262144, and the deployed pair reports 262144), and the batch total
+// shares that cap: AWS documents SendMessageBatch's individual and total
+// payload size as one shared limit and returns BatchRequestTooLong ("The
+// length of all the messages put together is more than the limit"). Ten of
+// these bodies are 873,840 bytes of body alone, so the service rejects such
+// a batch: the transport must chunk by cumulative bytes, not only by the
+// 10-entry limit.
+func TestBatchCumulativeCap(t *testing.T) {
+	const (
+		url     = "https://queue/up"
+		n       = 20
+		bodyLen = 64 * 1024
+	)
+	f := NewFakeQueue()
+	f.MaxBatchBytes = 262144 // the service's MaximumMessageSize
+	q := fakeSqsBridge(t, f, nil)
+
+	bodies := make([]string, n)
+	for i := range bodies {
+		b := make([]byte, bodyLen)
+		if _, err := rand.Read(b); err != nil {
+			t.Fatalf("rand.Read: %v", err)
+		}
+		bodies[i] = base64.StdEncoding.EncodeToString(b)
+	}
+
+	if err := q.SendMessageBatch(context.Background(), url, bodies); err != nil {
+		t.Fatalf("SendMessageBatch: %v", err)
+	}
+
+	// Every wire batch stayed inside the service cap, however the chunking
+	// picked its sizes.
+	if seen := f.MaxBatchSizeSeen(); seen > 262144 {
+		t.Errorf("largest batch = %d bytes, over the 262144-byte service cap", seen)
+	}
+	// All bodies arrived, in order: the adapter sends its batch calls
+	// serially and the fake keeps arrival order.
+	got := f.Bodies(url)
+	if len(got) != len(bodies) {
+		t.Fatalf("the queue holds %d bodies, want %d", len(got), len(bodies))
+	}
+	for i := range bodies {
+		if got[i] != bodies[i] {
+			t.Fatalf("queue body %d is not the body sent (len %d, want %d)", i, len(got[i]), len(bodies[i]))
+		}
+	}
+}
+
+// wireBatch is one batch call the bridge saw on the wire.
+type wireBatch struct {
+	entries int
+	bytes   int
+}
+
+// TestBatchMixedSizes sends bodies of 1 B, 200 KB, 64 KB, 64 KB and 10 B
+// through the real chunking: both limits must hold on every wire call and
+// every body must come out in order. The bodies are printable ASCII, which
+// survives the bridge's JSON byte-exact.
+func TestBatchMixedSizes(t *testing.T) {
+	const url = "https://queue/up"
+	fill := func(n int) string {
+		b := make([]byte, n)
+		if _, err := rand.Read(b); err != nil {
+			t.Fatalf("rand.Read: %v", err)
+		}
+		for i := range b {
+			b[i] = 'a' + b[i]%26
+		}
+		return string(b)
+	}
+	bodies := []string{fill(1), fill(200 * 1024), fill(64 * 1024), fill(64 * 1024), fill(10)}
+
+	f := NewFakeQueue()
+	f.MaxBatchBytes = 262144 // the service's MaximumMessageSize
+	var mu sync.Mutex
+	var wire []wireBatch
+	q := fakeSqsBridge(t, f, func(entries, bytes int) {
+		mu.Lock()
+		wire = append(wire, wireBatch{entries, bytes})
+		mu.Unlock()
+	})
+
+	if err := q.SendMessageBatch(context.Background(), url, bodies); err != nil {
+		t.Fatalf("SendMessageBatch: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	// Expected grouping: the 200 KB body stays with the 1 B one (200001 ≤
+	// 245760), but a 64 KB body beside it would pass the byte cap, so the
+	// three small bodies travel together in the second call.
+	wantSizes := []int{1 + 200*1024, 64*1024 + 64*1024 + 10}
+	wantEntries := []int{2, 3}
+	if len(wire) != len(wantSizes) {
+		t.Fatalf("%d wire batches, want %d: %+v", len(wire), len(wantSizes), wire)
+	}
+	for i, w := range wire {
+		if w.entries != wantEntries[i] || w.bytes != wantSizes[i] {
+			t.Errorf("batch %d = %d entries / %d bytes, want %d / %d", i, w.entries, w.bytes, wantEntries[i], wantSizes[i])
+		}
+		if w.entries > sqsBatchMaxEntries {
+			t.Errorf("batch %d carries %d entries, over the entry cap", i, w.entries)
+		}
+		if w.bytes > 262144 {
+			t.Errorf("batch %d = %d bytes, over the service cap", i, w.bytes)
+		}
+	}
+	if seen := f.MaxBatchSizeSeen(); seen > sqsBatchMaxBytes {
+		t.Errorf("largest batch = %d bytes, over the %d-byte chunk cap", seen, sqsBatchMaxBytes)
+	}
+
+	got := f.Bodies(url)
+	if len(got) != len(bodies) {
+		t.Fatalf("the queue holds %d bodies, want %d", len(got), len(bodies))
+	}
+	for i := range bodies {
+		if got[i] != bodies[i] {
+			t.Fatalf("queue body %d is not the body sent (len %d, want %d)", i, len(got[i]), len(bodies[i]))
+		}
+	}
 }
 
 func equal(got, want []string) bool {
