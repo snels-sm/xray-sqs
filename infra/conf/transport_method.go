@@ -1160,6 +1160,12 @@ func (c *YMQConfig) Build() (proto.Message, error) {
 	if c.GapTimeoutMs < 0 {
 		return nil, errors.New(`"gapTimeoutMs" must be at least 1, or 0 for the default`)
 	}
+	// A gap at or below the poller's long-poll wait would reset healthy
+	// connections on frames that are merely still invisible to the parked
+	// poll loops.
+	if c.GapTimeoutMs != 0 && c.GapTimeoutMs <= ymq.MinGapTimeoutMs {
+		return nil, errors.New(`"gapTimeoutMs" (`, c.GapTimeoutMs, `) must exceed the poller's worst-case wake window: "pollerWaitSeconds" is `, ymq.MinGapTimeoutMs/1000, ` s, so use a value above `, ymq.MinGapTimeoutMs, `, or 0 for the default of `, ymq.DefaultGapTimeoutMs)
+	}
 	if c.IdleTimeoutSecs < 0 {
 		return nil, errors.New(`"idleTimeoutSecs" must be at least 1, or 0 for the default`)
 	}

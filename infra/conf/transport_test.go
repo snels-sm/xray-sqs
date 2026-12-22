@@ -667,7 +667,7 @@ func ymqBuilt(t *testing.T, settings string) *ymq.Config {
 }
 
 func TestYMQStreamConfig(t *testing.T) {
-	got := ymqBuilt(t, `{"up": "https://example.invalid/up", "down": "test-queue-down", "endpoint": "https://message-queue.api.cloud.yandex.net", "region": "ru-central1", "accessKey": "a", "secretKey": "b", "segmentBytes": 65536, "flushIntervalMs": 50, "sendConcurrency": 2, "reorderCapBytes": 4194304, "gapTimeoutMs": 5000, "idleTimeoutSecs": 60, "compression": "flate", "provision": "warn", "retentionSecs": 3600}`)
+	got := ymqBuilt(t, `{"up": "https://example.invalid/up", "down": "test-queue-down", "endpoint": "https://message-queue.api.cloud.yandex.net", "region": "ru-central1", "accessKey": "a", "secretKey": "b", "segmentBytes": 65536, "flushIntervalMs": 50, "sendConcurrency": 2, "reorderCapBytes": 4194304, "gapTimeoutMs": 30000, "idleTimeoutSecs": 60, "compression": "flate", "provision": "warn", "retentionSecs": 3600}`)
 	want := &ymq.Config{
 		Up:              "https://example.invalid/up",
 		Down:            "test-queue-down",
@@ -679,7 +679,7 @@ func TestYMQStreamConfig(t *testing.T) {
 		FlushIntervalMs: 50,
 		SendConcurrency: 2,
 		ReorderCapBytes: 4194304,
-		GapTimeoutMs:    5000,
+		GapTimeoutMs:    30000,
 		IdleTimeoutSecs: 60,
 		Compression:     "flate",
 		Provision:       "warn",
@@ -849,6 +849,8 @@ func TestYMQValidationErrors(t *testing.T) {
 		{`{"up": "u", "down": "d", "sendConcurrency": -1}`, `"sendConcurrency"`},
 		{`{"up": "u", "down": "d", "reorderCapBytes": 1000}`, `"reorderCapBytes"`},
 		{`{"up": "u", "down": "d", "gapTimeoutMs": -1}`, `"gapTimeoutMs"`},
+		{`{"up": "u", "down": "d", "gapTimeoutMs": 5000}`, `"gapTimeoutMs" (5000) must exceed the poller's worst-case wake window: "pollerWaitSeconds" is 20 s`},
+		{`{"up": "u", "down": "d", "gapTimeoutMs": 20000}`, `"pollerWaitSeconds" is 20 s`},
 		{`{"up": "u", "down": "d", "idleTimeoutSecs": -1}`, `"idleTimeoutSecs"`},
 		{`{"up": "u", "down": "d", "retentionSecs": 30}`, `"retentionSecs"`},
 		{`{"up": "u", "down": "d", "retentionSecs": 1209601}`, `"retentionSecs"`},
@@ -868,7 +870,7 @@ func TestYMQValidationErrors(t *testing.T) {
 		`{"up": "u", "down": "d", "segmentBytes": 1}`,
 		`{"up": "u", "down": "d", "segmentBytes": 196576}`,
 		`{"up": "u", "down": "d", "reorderCapBytes": 196576}`,
-		`{"up": "u", "down": "d", "sendConcurrency": 1, "gapTimeoutMs": 1, "idleTimeoutSecs": 1, "flushIntervalMs": 0}`,
+		`{"up": "u", "down": "d", "sendConcurrency": 1, "gapTimeoutMs": 30000, "idleTimeoutSecs": 1, "flushIntervalMs": 0}`,
 		`{"up": "u", "down": "d", "retentionSecs": 60}`,
 		`{"up": "u", "down": "d", "retentionSecs": 1209600}`,
 		`{"up": "u", "down": "d", "compression": "none", "provision": "off"}`,

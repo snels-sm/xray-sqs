@@ -13,7 +13,13 @@ const (
 	DefaultFlushIntervalMs int32 = 20
 	DefaultSendConcurrency int32 = 4
 	DefaultReorderCapBytes int32 = 2097152
-	DefaultGapTimeoutMs    int32 = 10000
+	// DefaultGapTimeoutMs is the gap timer before an unrecovered hole tears
+	// the stream down. It must stay above the poller's worst-case wake
+	// window: two long polls of pollerWaitSeconds staggered by half a wait,
+	// plus the capped receive backoff, keep a delivered frame invisible to
+	// the connection for up to that long, and a shorter timer would reset
+	// healthy connections on merely-delayed frames.
+	DefaultGapTimeoutMs    int32 = 30000
 	DefaultIdleTimeoutSecs int32 = 300
 	DefaultRetentionSecs   int64 = 86400
 )
@@ -62,6 +68,13 @@ func (c *Config) GetReorderCapBytesOrDefault() int32 {
 	}
 	return c.ReorderCapBytes
 }
+
+// MinGapTimeoutMs is the smallest valid explicit gap timeout: it must
+// exceed the poller's long-poll wait (pollerWaitSeconds), the window in
+// which a delivered frame can stay invisible while a loop is parked in a
+// receive. DefaultGapTimeoutMs additionally covers the capped receive
+// backoff.
+const MinGapTimeoutMs = int32(pollerWaitSeconds) * 1000
 
 func (c *Config) GetGapTimeoutMsOrDefault() int32 {
 	if c == nil || c.GapTimeoutMs == 0 {
