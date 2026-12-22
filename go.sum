@@ -22,6 +22,8 @@ github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.20.16 h1:GKg9uZFENcaQv
 github.com/aws/aws-sdk-go-v2/service/internal/s3shared v1.20.16/go.mod h1:cDIIFdJj5KFfQ4Mhq+GRxFKmCdF7+3ryQ0GdIhbh+IY=
 github.com/aws/aws-sdk-go-v2/service/s3 v1.117.2 h1:rfANZzZpYD9N7+ypL0trRx/tJ2ub15Xum4C+iK1/V84=
 github.com/aws/aws-sdk-go-v2/service/s3 v1.117.2/go.mod h1:qoe00IK5vVqQ3IwUN/99OS93RSzSRsD2WfT5jU7Q47I=
+github.com/aws/aws-sdk-go-v2/service/sqs v1.54.1 h1:YtPNgjI/i/kax9VSlYpFpHRYnU+scWiDEipW02TY0jU=
+github.com/aws/aws-sdk-go-v2/service/sqs v1.54.1/go.mod h1:FXSijzrjMzuobVoomRfWE6SGntRkFTq/jkDFowMncqg=
 github.com/aws/smithy-go v1.29.0 h1:Ab/tU0YZ/n8dgnbV9LOit9rB1HXhL8/yNVt4akZLasc=
 github.com/aws/smithy-go v1.29.0/go.mod h1:YE2RhdIuDbA5E5bTdciG9KrW3+TiEONeUWCqxX9i1Fc=
 github.com/bitfield/gotestdox v0.2.2 h1:x6RcPAbBbErKLnapz1QeAlf3ospg8efBsedU93CDsnE=
