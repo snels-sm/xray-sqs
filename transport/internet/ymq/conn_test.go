@@ -14,7 +14,6 @@ import (
 	mrand "math/rand"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -291,29 +290,20 @@ func TestConnDuplicateDrop(t *testing.T) {
 	}
 }
 
-func TestConnGapPauseReset(t *testing.T) {
+func TestConnGapReset(t *testing.T) {
 	id := testID(3)
 	sent := newSentLog()
 	cfg := connConfig(64, 256)
 	c, clk := newTestConn(t, DirClientToServer, id, cfg, sent.send)
 
-	var pauseCalls, resumeCalls int32
-	c.SetPauseCallbacks(
-		func() { atomic.AddInt32(&pauseCalls, 1) },
-		func() { atomic.AddInt32(&resumeCalls, 1) },
-	)
-
-	// Frames 0..3 deliver, nextOff becomes 256. Frame 9 (offset 576) is past
-	// nextOff+cap (512): the poller pauses once and the frame stays pending.
+	// Frames 0..3 deliver, nextOff becomes 256. Frame 9 (offset 576) sits
+	// past nextOff+cap (512) and stays pending behind its hole.
 	for i := 0; i < 4; i++ {
 		c.enqueue(dataFrame(id, DirServerToClient, uint64(i)*64, payloadOf(t, 64, byte(i))))
 	}
 	c.enqueue(dataFrame(id, DirServerToClient, 576, payloadOf(t, 64, 0xEE)))
-	if got := atomic.LoadInt32(&pauseCalls); got != 1 {
-		t.Fatalf("onPause called %d times after the beyond-cap hole, want 1", got)
-	}
-	if got := atomic.LoadInt32(&resumeCalls); got != 0 {
-		t.Fatalf("onResume called %d times before any delivery, want 0", got)
+	if st := c.Stats(); st.Pending != 1 {
+		t.Fatalf("Pending after the beyond-cap hole: %d, want 1 (never drop)", st.Pending)
 	}
 
 	// The hole never fills; the pending frame ages past the gap timeout.
@@ -321,9 +311,6 @@ func TestConnGapPauseReset(t *testing.T) {
 	c.checkGap()
 	readReset(t, c, 2*time.Second)
 
-	if got := atomic.LoadInt32(&resumeCalls); got != 0 {
-		t.Fatalf("onResume called %d times across the reset, want 0", got)
-	}
 	// The writer side is torn down too: a blocked or fresh Write fails.
 	done := make(chan error, 1)
 	go func() {
@@ -373,66 +360,56 @@ func TestConnFinEOF(t *testing.T) {
 	}
 }
 
-func TestConnCapPauseResume(t *testing.T) {
+// TestConnWarnsOnceOverCap holds segments behind a hole over a tiny cap:
+// the first over-cap enqueue logs the one advisory warning, further
+// over-cap segments stay silent, and every segment is kept regardless —
+// the cap is a warning threshold, never a drop limit.
+func TestConnWarnsOnceOverCap(t *testing.T) {
 	id := testID(5)
 	sent := newSentLog()
-	c, _ := newTestConn(t, DirClientToServer, id, connConfig(64, 256), sent.send)
+	c, _ := newTestConn(t, DirClientToServer, id, connConfig(64, 128), sent.send)
 
-	var pauseCalls, resumeCalls int32
-	c.SetPauseCallbacks(
-		func() { atomic.AddInt32(&pauseCalls, 1) },
-		func() { atomic.AddInt32(&resumeCalls, 1) },
-	)
+	// Frames at 64-byte offsets: pendingBytes crosses the 128-byte cap on
+	// the third frame and stays over it.
+	for i := 1; i <= 5; i++ {
+		c.enqueue(dataFrame(id, DirServerToClient, uint64(i)*64, payloadOf(t, 64, byte(i))))
+		if st := c.Stats(); st.Pending != uint64(i) {
+			t.Fatalf("Pending after %d over-cap segments: %d, want %d (never drop)", i, st.Pending, i)
+		}
+	}
+	if n := c.capWarnings; n != 1 {
+		t.Fatalf("the over-cap warning fired %d times, want exactly 1", n)
+	}
 
-	// nextOff is 0; frames at 64..256 fill the reorder cap exactly (256
-	// bytes). Frame 5 pushes pendingBytes to 320 over the cap: kept, and
-	// the poller pauses (the cap is the pause threshold, not a drop
-	// limit — a dropped frame is a permanent hole).
-	for i := 1; i <= 4; i++ {
+	for i := 6; i <= 8; i++ {
 		c.enqueue(dataFrame(id, DirServerToClient, uint64(i)*64, payloadOf(t, 64, byte(i))))
 	}
-	if st := c.Stats(); st.Pending != 4 {
-		t.Fatalf("Pending after 4 out-of-order frames: %d, want 4", st.Pending)
-	}
-	c.enqueue(dataFrame(id, DirServerToClient, 320, payloadOf(t, 64, 0x55)))
-	if got := atomic.LoadInt32(&pauseCalls); got != 1 {
-		t.Fatalf("onPause called %d times after the cap overflow, want 1", got)
-	}
-	if st := c.Stats(); st.Pending != 5 {
-		t.Fatalf("Pending with the over-cap frame held: %d, want 5", st.Pending)
+	if n := c.capWarnings; n != 1 {
+		t.Fatalf("the over-cap warning fired %d times total, want exactly 1", n)
 	}
 
-	// The missing head arrives: full cascade — the over-cap frame included
-	// — the buffer drains, resume.
-	c.enqueue(dataFrame(id, DirServerToClient, 0, payloadOf(t, 64, 0x00)))
-	if got := atomic.LoadInt32(&resumeCalls); got != 1 {
-		t.Fatalf("onResume called %d times after the drain, want 1", got)
-	}
-
-	got := readN(t, c, 6*64, 2*time.Second)
-	want := make([]byte, 0, 6*64)
-	for i := 0; i <= 5; i++ {
-		fill := byte(i)
-		if i == 5 {
-			fill = 0x55
-		}
-		want = append(want, payloadOf(t, 64, fill)...)
+	// The hole still fills and everything delivers: the warning changed
+	// nothing about the data path.
+	c.enqueue(dataFrame(id, DirServerToClient, 0, payloadOf(t, 64, 0)))
+	got := readN(t, c, 9*64, 2*time.Second)
+	want := make([]byte, 0, 9*64)
+	for i := 0; i < 9; i++ {
+		want = append(want, payloadOf(t, 64, byte(i))...)
 	}
 	if !bytes.Equal(got, want) {
-		t.Fatalf("cascade delivery differs: got %d bytes", len(got))
+		t.Fatal("cascade delivery differs from the pushed segments")
 	}
-	if st := c.Stats(); st.Pending != 0 || st.Dups != 0 || st.BytesIn != 384 {
-		t.Fatalf("stats after the drain: %+v, want Pending=0 Dups=0 BytesIn=384", st)
+	if st := c.Stats(); st.Pending != 0 || st.Dups != 0 || st.BytesIn != 9*64 {
+		t.Fatalf("stats after the drain: %+v, want Pending=0 Dups=0 BytesIn=%d", st, 9*64)
 	}
 }
 
 // TestConnHoleAtStartOverCapCompletes is the over-cap recovery scenario:
 // 3 MiB arrives with a hole at offset 0 and a 2 MiB reorder cap. Every
-// fetched frame must be kept — the cap only pauses the poller, dropping a
-// fetched frame is a permanent hole (the queue message is already deleted
-// and there is no retransmission) — and when the missing head frame lands
-// (still within the pause's in-flight window), the cascade delivers the
-// whole stream and the conn resumes.
+// fetched frame must be kept — dropping a fetched frame is a permanent
+// hole (the queue message is already deleted and there is no
+// retransmission), however far over the cap the buffer grows — and when
+// the missing head frame lands, the cascade delivers the whole stream.
 func TestConnHoleAtStartOverCapCompletes(t *testing.T) {
 	id := testID(14)
 	sent := newSentLog()
@@ -446,19 +423,11 @@ func TestConnHoleAtStartOverCapCompletes(t *testing.T) {
 	for i := range payloads {
 		payloads[i] = payloadOf(t, frameLen, byte(i))
 	}
-	var pauseCalls, resumeCalls int32
-	c.SetPauseCallbacks(
-		func() { atomic.AddInt32(&pauseCalls, 1) },
-		func() { atomic.AddInt32(&resumeCalls, 1) },
-	)
 
 	// The response minus its head frame, as a burst that runs the reorder
-	// buffer over the 2 MiB cap.
+	// buffer far over the 2 MiB cap; every fetched frame is kept.
 	for i := 1; i < frames; i++ {
 		c.enqueue(dataFrame(id, DirServerToClient, uint64(i)*frameLen, payloads[i]))
-	}
-	if got := atomic.LoadInt32(&pauseCalls); got != 1 {
-		t.Fatalf("onPause called %d times once over the cap, want 1", got)
 	}
 	if st := c.Stats(); st.Pending != frames-1 {
 		t.Fatalf("Pending after the over-cap burst: %d, want %d (every fetched frame kept)", st.Pending, frames-1)
@@ -477,11 +446,8 @@ func TestConnHoleAtStartOverCapCompletes(t *testing.T) {
 		readDone <- out
 	}()
 
-	// The head frame lands: full cascade, the buffer drains, resume.
+	// The head frame lands: the full cascade drains the buffer.
 	c.enqueue(dataFrame(id, DirServerToClient, 0, payloads[0]))
-	if got := atomic.LoadInt32(&resumeCalls); got != 1 {
-		t.Fatalf("onResume called %d times after the drain, want 1", got)
-	}
 
 	want := make([]byte, 0, frames*frameLen)
 	for _, p := range payloads {

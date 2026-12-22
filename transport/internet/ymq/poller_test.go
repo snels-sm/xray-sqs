@@ -1,8 +1,10 @@
 package ymq
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -221,5 +223,108 @@ func TestPollerParallelReceive(t *testing.T) {
 	p.mu.Unlock()
 	if alive != 0 {
 		t.Fatalf("release returned with %d loops alive", alive)
+	}
+}
+
+// TestPollerKeepsReceivingOverCap drives 1 MiB through the real poller to a
+// conn whose reorder cap is 64 KiB with the head segment withheld until
+// last: the reorder buffer runs far over the cap behind the hole, and the
+// poller must keep receiving anyway — pausing at the cap deadlocks the
+// conn, because only a fresh receive can deliver the missing head and
+// unblock the reorder assembly.
+func TestPollerKeepsReceivingOverCap(t *testing.T) {
+	fake := NewFakeQueue()
+	p := newTestPoller(fake, "fake://cap", DirServerToClient)
+	t.Cleanup(p.release)
+
+	const (
+		frameLen = 64 * 1024
+		frames   = 16 // 16 x 64 KiB = 1 MiB
+	)
+	cfg := &Config{
+		SegmentBytes:    frameLen,
+		ReorderCapBytes: frameLen,
+		SendConcurrency: 2,
+		GapTimeoutMs:    30000,
+		IdleTimeoutSecs: 300,
+	}
+	id := testID(0x20)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	conn := NewConn(ctx, id, DirClientToServer, cfg, func(context.Context, []string) error { return nil }, context.Background())
+	t.Cleanup(func() { conn.Close() })
+	sink := &connSink{conn: conn}
+	if !p.register(id, sink) {
+		t.Fatal("register failed")
+	}
+	go p.loop(0)
+
+	payloads := make([][]byte, frames)
+	bodies := make([]string, frames)
+	for i := range payloads {
+		payloads[i] = payloadOf(t, frameLen, byte(i))
+		b, err := Encode(dataFrame(id, DirServerToClient, uint64(i)*frameLen, payloads[i]))
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		bodies[i] = b
+	}
+
+	// The reader starts before the head lands: the head's cascade fills the
+	// conn's bounded read pipe and blocks until the reader drains it.
+	got := make([]byte, frames*frameLen)
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(conn, got)
+		readDone <- err
+	}()
+
+	// The stream minus its head segment, delivered in order.
+	for i := 1; i < frames; i++ {
+		if err := fake.SendMessage(context.Background(), "fake://cap", bodies[i]); err != nil {
+			t.Fatalf("SendMessage %d: %v", i, err)
+		}
+	}
+
+	// The buffer is now far over the cap behind the hole; the poller must
+	// still drain the queue. Code that pauses the poller at the cap parks
+	// the loop here: the tail frames stay unreceived and the wait times out.
+	waitUntil(t, "the over-cap tail to be received and deleted", func() bool {
+		return len(fake.Bodies("fake://cap")) == 0 && conn.Stats().Pending == frames-1
+	})
+
+	// Receiving continues past the cap point: the receive counter grows
+	// after the whole over-cap tail has been consumed.
+	at := fake.ReceiveCalls()
+	waitUntil(t, "the poller to keep receiving past the cap", func() bool {
+		return fake.ReceiveCalls() > at
+	})
+
+	// The withheld head arrives last: it fills the hole and the whole
+	// 1 MiB cascades out byte-identical.
+	if err := fake.SendMessage(context.Background(), "fake://cap", bodies[0]); err != nil {
+		t.Fatalf("SendMessage head: %v", err)
+	}
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("ReadFull of %d bytes: %v", len(got), err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out reading %d bytes: the poller stopped receiving at the cap", len(got))
+	}
+
+	want := make([]byte, 0, frames*frameLen)
+	for _, payload := range payloads {
+		want = append(want, payload...)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("delivered bytes differ from the 1 MiB stream")
+	}
+	if st := conn.Stats(); st.Dups != 0 || st.Pending != 0 || st.FramesIn != frames || st.BytesIn != frames*frameLen {
+		t.Fatalf("stats after the head: %+v, want Dups=0 Pending=0 FramesIn=%d BytesIn=%d", st, frames, frames*frameLen)
+	}
+	if left := len(fake.Bodies("fake://cap")); left != 0 {
+		t.Fatalf("%d frame(s) left in the queue", left)
 	}
 }

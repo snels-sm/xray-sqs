@@ -150,8 +150,7 @@ func (l *Listener) openSyn(f *Frame) bool {
 		held.timer.Stop()
 	}
 	conn := NewConn(l.ctx, f.ConnID, DirServerToClient, l.cfg, queueSender(l.client, l.queues.Down), l.logCtx)
-	sink := &connSink{p: l.poller, conn: conn}
-	conn.SetPauseCallbacks(sink.onPause, sink.onResume)
+	sink := &connSink{conn: conn}
 	if !l.poller.register(f.ConnID, sink) {
 		// A conn with this id is already tracked: the second SYN of a
 		// batch raced ahead of the register, the poller routes to the

@@ -28,20 +28,14 @@ type frameSink interface {
 }
 
 // connSink is the frameSink of one Conn, shared by the dialer and the
-// listener. It reports the arrival of a SYN (the SYN-ACK signal of the
-// dialer) through syn, and turns the conn's reorder-cap pause and resume
-// into the poller's pause refcount, so a stalled conn stops the loop from
-// receiving while its peers keep going.
+// listener. It reports the arrival of a SYN through syn: on the client side
+// a SYN is the SYN-ACK of the dialer, on the server side it is ordinary
+// conn input.
 type connSink struct {
-	p    *poller
 	conn *Conn
 	// syn carries one token per arrived SYN frame; nil on the server side,
 	// where a SYN is ordinary conn input.
 	syn chan struct{}
-
-	// paused reports whether this sink currently holds one of the poller's
-	// pause refs. Guarded by p.mu.
-	paused bool
 }
 
 func (s *connSink) accept(body string) bool {
@@ -60,42 +54,6 @@ func (s *connSink) accept(body string) bool {
 	}
 	s.conn.enqueue(f)
 	return true
-}
-
-func (s *connSink) onPause() {
-	s.p.mu.Lock()
-	if !s.paused {
-		s.paused = true
-		s.p.pauseRefs++
-	}
-	s.p.mu.Unlock()
-}
-
-func (s *connSink) onResume() {
-	s.p.releasePause(s)
-}
-
-// releasePause drops the sink's pause ref, if it holds one.
-func (p *poller) releasePause(s *connSink) {
-	p.mu.Lock()
-	p.dropPauseLocked(s)
-	p.mu.Unlock()
-}
-
-func (p *poller) dropPauseLocked(s *connSink) {
-	if !s.paused {
-		return
-	}
-	s.paused = false
-	p.pauseRefs--
-	if p.pauseRefs <= 0 {
-		// Broadcast: close the current resume channel and replace it, so
-		// every loop parked on the pause gate wakes and re-checks the
-		// refcount. A single send would wake one loop and leave the others
-		// parked forever with no pause left to wait for.
-		close(p.resume)
-		p.resume = make(chan struct{})
-	}
 }
 
 // pollerKey identifies one inbound queue of one process: the same endpoint,
@@ -146,7 +104,7 @@ const (
 	// the wait, keep a fresh poll issuing about every 10s, so a waiting
 	// frame is picked up within half the wait in the worst case. This is
 	// still one poller per queue per process: both loops route through the
-	// same sink registry and share the pause refcount.
+	// same sink registry.
 	pollerLoops   = 2
 	pollerStagger = pollerWaitSeconds * time.Second / 2
 	// warnReceiveCount is the ApproximateReceiveCount at which a message is
@@ -186,11 +144,9 @@ type poller struct {
 	backoffMax     time.Duration
 	staggerStep    time.Duration
 
-	mu        sync.Mutex
-	refs      int
-	sinks     map[[16]byte]frameSink
-	pauseRefs int
-	resume    chan struct{}
+	mu    sync.Mutex
+	refs  int
+	sinks map[[16]byte]frameSink
 
 	receiveCalls atomic.Int64
 	deleteCalls  atomic.Int64
@@ -228,7 +184,6 @@ func getPoller(key pollerKey, client QueueClient, queueURL string, cfg *Config, 
 		cancel:         cancel,
 		done:           make(chan struct{}),
 		sinks:          make(map[[16]byte]frameSink),
-		resume:         make(chan struct{}),
 		refs:           1,
 		waitSeconds:    pollerWaitSeconds,
 		visibilitySecs: pollerVisibilitySecs,
@@ -277,17 +232,11 @@ func (p *poller) register(id [16]byte, sink frameSink) bool {
 	return true
 }
 
-// unregister removes a conn's sink and any pause ref it holds, so a conn
-// that died paused cannot leave the poller parked forever.
+// unregister removes a conn's sink, so frames for a dead conn are dropped
+// as unrouted instead of reaching it.
 func (p *poller) unregister(id [16]byte) {
 	p.mu.Lock()
-	sink, ok := p.sinks[id]
-	if ok {
-		delete(p.sinks, id)
-		if cs, isConn := sink.(*connSink); isConn {
-			p.dropPauseLocked(cs)
-		}
-	}
+	delete(p.sinks, id)
 	p.mu.Unlock()
 }
 
@@ -347,10 +296,9 @@ func (p *poller) deferredStart(i int) bool {
 }
 
 // loop receives until the poller's context is cancelled: long poll, decode,
-// route, delete after handoff, exponential backoff on errors, pause while
-// any conn asks for it. pollerLoops copies of it run per poller, each with
-// its own backoff curve; they share the sinks, the pause refcount and the
-// resume broadcast.
+// route, delete after handoff, exponential backoff on errors. pollerLoops
+// copies of it run per poller, each with its own backoff curve; they share
+// the sinks.
 func (p *poller) loop(i int) {
 	defer p.loopDone()
 	if p.deferredStart(i) {
@@ -360,26 +308,7 @@ func (p *poller) loop(i int) {
 	defer errors.LogDebug(p.logCtx, "ymq: poller of ", p.queueURL, ": receive loop ", i, " stopped")
 
 	backoff := p.backoffBase
-	pauseLogged := false
 	for {
-		p.mu.Lock()
-		paused := p.pauseRefs > 0
-		ch := p.resume
-		p.mu.Unlock()
-		if paused {
-			if !pauseLogged {
-				pauseLogged = true
-				errors.LogInfo(p.logCtx, "ymq: poller of ", p.queueURL, ": paused, a conn is over its reorder cap")
-			}
-			select {
-			case <-p.ctx.Done():
-				return
-			case <-ch:
-			}
-			continue
-		}
-		pauseLogged = false
-
 		start := time.Now()
 		msgs, err := p.client.ReceiveMessage(p.ctx, p.queueURL, pollerMaxMessages, p.waitSeconds, p.visibilitySecs)
 		dur := time.Since(start)

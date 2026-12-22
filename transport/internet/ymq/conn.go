@@ -68,13 +68,6 @@ type ConnStats struct {
 	BytesOut uint64
 }
 
-// pauseHooks is the poller's pause/resume pair, set once via
-// SetPauseCallbacks and swapped atomically.
-type pauseHooks struct {
-	onPause  func()
-	onResume func()
-}
-
 // pendingSeg is one out-of-order frame's payload copied out of the queue
 // message, waiting for its offset to become the read position.
 type pendingSeg struct {
@@ -84,8 +77,8 @@ type pendingSeg struct {
 
 // Conn is a stream over a pair of queues. It implements net.Conn (hence
 // stat.Connection). One Read goroutine and one Write-side caller may use it
-// concurrently, like any Xray connection; enqueue and the pause/resume
-// callbacks are for the poller goroutine.
+// concurrently, like any Xray connection; enqueue is for the poller
+// goroutine.
 type Conn struct {
 	id     [16]byte
 	outDir byte
@@ -118,10 +111,10 @@ type Conn struct {
 	pending      map[uint64]*pendingSeg
 	pendingBytes int
 	capBytes     int
+	capWarnings  int
 	finAt        *uint64
 	finSetAt     time.Time
 	finClosed    bool
-	paused       bool
 	lastActivity time.Time
 
 	// writeMu guards the outbound staging buffer; it is held across the
@@ -149,8 +142,6 @@ type Conn struct {
 
 	gapTimeout  time.Duration
 	idleTimeout time.Duration
-
-	cb atomic.Pointer[pauseHooks]
 
 	tornFlag   int32
 	closedFlag int32
@@ -287,15 +278,15 @@ func (c *Conn) accept(body string) bool {
 // offset state machine.
 //
 // Memory safety of the reorder buffer: an out-of-order frame is always
-// kept. A dropped frame would be a permanent hole — its queue message is
-// already deleted and the protocol has no retransmission — so capBytes is
-// the poller's pause threshold, never a drop limit: once pendingBytes
-// reaches the cap the poller stops calling ReceiveMessage, and while it is
-// paused only the batches its receive loops already fetched (at most 2 ×
-// 10 frames) can still arrive and be appended. Pending therefore stays
-// bounded at cap + in-flight; a conn whose missing frames sit behind the
-// pause point cannot recover and is torn down by the gap timer instead of
-// hanging or growing without bound.
+// kept — a dropped frame would be a permanent hole, its queue message is
+// already deleted and the protocol has no retransmission — and the poller
+// keeps receiving whatever the buffer holds: stopping at capBytes would
+// deadlock the conn, because a hole at the read position can only be
+// filled by a receive. capBytes is therefore only the advisory warning
+// threshold: crossing it logs one warning per conn and nothing else. A
+// conn whose hole never fills is torn down by the gap timer, which bounds
+// the reorder memory at gap timeout times the receive throughput
+// (~30 s × ~170 KiB/s ≈ 5 MiB) instead of hanging or growing unbounded.
 func (c *Conn) enqueue(f *Frame) {
 	if f == nil {
 		return
@@ -306,7 +297,6 @@ func (c *Conn) enqueue(f *Frame) {
 	atomic.AddUint64(&c.framesIn, 1)
 
 	pong := false
-	var fire []func()
 
 	c.recvMu.Lock()
 	c.lastActivity = c.currentTime()
@@ -320,34 +310,30 @@ func (c *Conn) enqueue(f *Frame) {
 	case f.PONG:
 		// liveness only; lastActivity is already refreshed
 	default:
-		fire = c.handleDataLocked(f)
+		c.handleDataLocked(f)
 	}
 	c.recvMu.Unlock()
 
-	for _, fn := range fire {
-		fn()
-	}
 	if pong {
 		c.sendPONG()
 	}
 }
 
-// handleDataLocked runs the offset state machine for a data or FIN frame. It
-// must be called with recvMu held; pause/resume transitions are returned to
-// be fired after the lock is released.
-func (c *Conn) handleDataLocked(f *Frame) (fire []func()) {
+// handleDataLocked runs the offset state machine for a data or FIN frame.
+// It must be called with recvMu held.
+func (c *Conn) handleDataLocked(f *Frame) {
 	if c.finClosed {
 		// Anything after the delivered end of the stream is a retransmission
 		// of the FIN region.
 		c.dups++
-		return nil
+		return
 	}
 
 	if f.FIN {
 		end := f.Off + uint64(f.OrigLen)
 		if end < c.nextOff || (c.finAt != nil && end <= *c.finAt) {
 			c.dups++
-			return nil
+			return
 		}
 		// The FIN must sit in sequence: remember where the stream ends and
 		// close the reader once the cascade reaches it. A FIN whose end is
@@ -359,7 +345,7 @@ func (c *Conn) handleDataLocked(f *Frame) (fire []func()) {
 
 	if _, dup := c.pending[f.Off]; dup {
 		c.dups++
-		return fire
+		return
 	}
 
 	off, payload := f.Off, f.Payload
@@ -368,7 +354,7 @@ func (c *Conn) handleDataLocked(f *Frame) (fire []func()) {
 			if !f.FIN {
 				c.dups++
 			}
-			return fire
+			return
 		}
 		if off < c.nextOff {
 			// Partial retransmission: drop the already-delivered head.
@@ -380,23 +366,19 @@ func (c *Conn) handleDataLocked(f *Frame) (fire []func()) {
 		} else {
 			// Out of order. The frame is kept whatever the buffer holds: a
 			// dropped frame is a permanent hole, the queue message is gone
-			// and nothing retransmits. The cap only pauses the poller (see
-			// enqueue for the bound that makes this safe).
-			if off > c.nextOff+uint64(c.capBytes) {
-				if fn := c.pauseLocked(); fn != nil {
-					fire = append(fire, fn)
-				}
-			}
-			if c.pendingBytes+len(payload) > c.capBytes {
-				if fn := c.pauseLocked(); fn != nil {
-					fire = append(fire, fn)
-				}
-			}
+			// and nothing retransmits. The cap below is only the advisory
+			// warning threshold; see enqueue for the bound that keeps the
+			// buffer's memory finite.
 			// Copy before the poller deletes the queue message.
 			data := make([]byte, len(payload))
 			copy(data, payload)
 			c.pending[off] = &pendingSeg{data: data, at: c.currentTime()}
 			c.pendingBytes += len(data)
+			if c.pendingBytes > c.capBytes && c.capWarnings == 0 {
+				c.capWarnings = 1
+				errors.LogWarning(c.logCtx, "ymq: conn ", c.tag(), ": reorder buffer over reorderCapBytes (",
+					c.capBytes, " bytes), ", c.pendingBytes, " bytes pending behind a hole")
+			}
 		}
 	}
 
@@ -405,10 +387,6 @@ func (c *Conn) handleDataLocked(f *Frame) (fire []func()) {
 		c.readPipeW.Close()
 		c.finClosed = true
 	}
-	if fn := c.maybeResumeLocked(); fn != nil {
-		fire = append(fire, fn)
-	}
-	return fire
 }
 
 // deliverLocked delivers payload at the read position and then cascades over
@@ -450,48 +428,6 @@ func (c *Conn) deliverBytesLocked(data []byte) bool {
 		return false
 	}
 	return true
-}
-
-// pauseLocked enters the paused state once. Called with recvMu held.
-func (c *Conn) pauseLocked() func() {
-	if c.paused {
-		return nil
-	}
-	c.paused = true
-	if hooks := c.cb.Load(); hooks != nil && hooks.onPause != nil {
-		return hooks.onPause
-	}
-	return nil
-}
-
-// maybeResumeLocked leaves the paused state when the reorder buffer dropped
-// under half the cap and no hole past the cap remains. Called with recvMu
-// held.
-func (c *Conn) maybeResumeLocked() func() {
-	if !c.paused {
-		return nil
-	}
-	if 2*int64(c.pendingBytes) >= int64(c.capBytes) {
-		return nil
-	}
-	for off := range c.pending {
-		if off > c.nextOff+uint64(c.capBytes) {
-			return nil
-		}
-	}
-	c.paused = false
-	if hooks := c.cb.Load(); hooks != nil && hooks.onResume != nil {
-		return hooks.onResume
-	}
-	return nil
-}
-
-// SetPauseCallbacks installs the poller's hooks: onPause fires once when the
-// reorder buffer overflows (the poller stops calling ReceiveMessage until
-// onResume fires), onResume once the buffer drained under half the cap
-// without a hole past the cap.
-func (c *Conn) SetPauseCallbacks(onPause, onResume func()) {
-	c.cb.Store(&pauseHooks{onPause: onPause, onResume: onResume})
 }
 
 // checkGap tears the conn down when the oldest waiting segment (or a not yet

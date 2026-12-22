@@ -65,6 +65,18 @@ type FakeQueue struct {
 	// FailNextReceive is consumed by the next ReceiveMessage call, whether
 	// or not the queue had messages.
 	FailNextReceive error
+
+	// receiveCalls counts every ReceiveMessage call, empty ones included.
+	receiveCalls int
+}
+
+// ReceiveCalls returns the number of ReceiveMessage calls the fake has
+// served, empty ones included: tests assert the receive loop's liveness
+// against it instead of sleeping.
+func (f *FakeQueue) ReceiveCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.receiveCalls
 }
 
 // NewFakeQueue returns an empty fake whose clock is time.Now.
@@ -197,6 +209,7 @@ func (f *FakeQueue) ReceiveMessage(ctx context.Context, queueURL string, maxNumb
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.receiveCalls++
 	msgs := make([]Message, 0, maxNumberOfMessages)
 	now := f.Now()
 	for _, m := range f.queues[queueURL] {

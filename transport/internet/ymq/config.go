@@ -12,6 +12,12 @@ const (
 	DefaultSegmentBytes    int32 = 196576
 	DefaultFlushIntervalMs int32 = 20
 	DefaultSendConcurrency int32 = 4
+	// DefaultReorderCapBytes is the advisory warning threshold of the
+	// reorder buffer, not a pause or a drop limit: frames beyond it are
+	// always kept and the poller never stops receiving. Reorder memory per
+	// conn is bounded by the gap timeout times the receive throughput, not
+	// by the cap: a hole blocks delivery until the gap timer tears the conn
+	// down — ~30 s × ~170 KiB/s ≈ 5 MiB.
 	DefaultReorderCapBytes int32 = 2097152
 	// DefaultGapTimeoutMs is the gap timer before an unrecovered hole tears
 	// the stream down. It must stay above the poller's worst-case wake
@@ -62,6 +68,12 @@ func (c *Config) GetSendConcurrencyOrDefault() int32 {
 	return c.SendConcurrency
 }
 
+// GetReorderCapBytesOrDefault returns the advisory warning threshold of
+// the reorder buffer. Crossing it logs one warning per conn and changes
+// nothing else: frames are always kept and the poller keeps receiving, so
+// a hole is filled by the next receive instead of deadlocking the queue.
+// The per-conn memory this bounds is the gap timeout times the receive
+// throughput (~30 s × ~170 KiB/s ≈ 5 MiB), not the cap itself.
 func (c *Config) GetReorderCapBytesOrDefault() int32 {
 	if c == nil || c.ReorderCapBytes == 0 {
 		return DefaultReorderCapBytes

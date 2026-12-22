@@ -101,7 +101,6 @@ func newTestPoller(client QueueClient, queueURL string, inDir byte) *poller {
 		cancel:         cancel,
 		done:           make(chan struct{}),
 		sinks:          make(map[[16]byte]frameSink),
-		resume:         make(chan struct{}),
 		refs:           1,
 		waitSeconds:    pollerWaitSeconds,
 		visibilitySecs: pollerVisibilitySecs,
@@ -533,81 +532,6 @@ func TestPollerBackoff(t *testing.T) {
 	waitUntil(t, "backoff to reset after a success", func() bool {
 		return p.backoffCount() == 0 && p.receiveCalls.Load() >= 2
 	})
-}
-
-// TestPauseResume pauses the poller through a conn at its reorder cap and
-// expects the receive count to stay flat until the conn is gone.
-func TestPauseResume(t *testing.T) {
-	fake := NewFakeQueue()
-	cc := &countingClient{QueueClient: fake}
-	p := newTestPoller(cc, "fake://up", DirClientToServer)
-	defer p.release()
-
-	cfg := &Config{
-		SegmentBytes:    4096,
-		ReorderCapBytes: 1024,
-		GapTimeoutMs:    10000,
-		IdleTimeoutSecs: 60,
-	}
-	id := testID(7)
-	send := newSentLog()
-	conn := NewConn(context.Background(), id, DirServerToClient, cfg, send.send, context.Background())
-	t.Cleanup(func() { conn.Close() })
-	sink := &connSink{p: p, conn: conn}
-	conn.SetPauseCallbacks(sink.onPause, sink.onResume)
-	if !p.register(id, sink) {
-		t.Fatal("register of a fresh id failed")
-	}
-	go p.loop(0)
-
-	// A frame beyond the reorder cap pauses the poller; it is consumed and
-	// deleted as pending.
-	past, err := Encode(dataFrame(id, DirClientToServer, 8192, payloadOf(t, 512, 1)))
-	if err != nil {
-		t.Fatalf("Encode: %v", err)
-	}
-	if err := fake.SendMessage(context.Background(), "fake://up", past); err != nil {
-		t.Fatalf("SendMessage: %v", err)
-	}
-	waitUntil(t, "the poller to pause", func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.pauseRefs == 1
-	})
-	n := cc.receives.Load()
-
-	// While paused the loop must not call ReceiveMessage: the missing head
-	// frame stays in the queue and the receive count stays flat.
-	head, err := Encode(dataFrame(id, DirClientToServer, 0, payloadOf(t, 512, 2)))
-	if err != nil {
-		t.Fatalf("Encode: %v", err)
-	}
-	if err := fake.SendMessage(context.Background(), "fake://up", head); err != nil {
-		t.Fatalf("SendMessage: %v", err)
-	}
-	flat := time.Now().Add(150 * time.Millisecond)
-	for time.Now().Before(flat) {
-		if got := cc.receives.Load(); got != n {
-			t.Fatalf("the poller received while paused: %d -> %d", n, got)
-		}
-		runtime.Gosched()
-	}
-	if conn.Stats().BytesIn != 0 {
-		t.Fatalf("%d bytes were delivered while paused", conn.Stats().BytesIn)
-	}
-
-	// Unregistering the paused conn releases the poller; the head frame is
-	// then received and deleted as unknown.
-	p.unregister(id)
-	waitUntil(t, "the poller to resume receiving", func() bool {
-		return cc.receives.Load() > n
-	})
-	waitUntil(t, "the head frame to be deleted", func() bool {
-		return len(fake.Bodies("fake://up")) == 0
-	})
-	if conn.Stats().BytesIn != 0 {
-		t.Fatal("the head frame reached the unregistered conn")
-	}
 }
 
 // TestListenerClose closes a listener with two live server conns: they are

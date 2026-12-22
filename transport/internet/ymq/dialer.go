@@ -120,8 +120,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			return nil, err
 		}
 		conn := NewConn(ctx, id, DirClientToServer, cfg, queueSender(client, queues.Up), ctx)
-		sink := &connSink{p: poller, conn: conn, syn: make(chan struct{}, 1)}
-		conn.SetPauseCallbacks(sink.onPause, sink.onResume)
+		sink := &connSink{conn: conn, syn: make(chan struct{}, 1)}
 		if !poller.register(id, sink) {
 			// Random 16 bytes colliding with a live conn: drop this one,
 			// the loop tries a fresh id.
