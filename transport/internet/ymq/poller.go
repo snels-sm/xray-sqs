@@ -1,11 +1,13 @@
-// The poller side of the transport: one ReceiveMessage loop per inbound
-// queue per process, shared by every conn of that queue through a registry
-// with refcounting. The client polls its DOWN queue (server-to-client
-// frames), the server polls its UP queue (client-to-server frames); the
-// loop decodes every message, routes it to the sink registered for its
-// conn id, and deletes the message only after the sink accepted it, so a
-// crash between receive and handoff redelivers the frame instead of
-// losing it.
+// The poller side of the transport: pollerLoops concurrent ReceiveMessage
+// loops per inbound queue per process, shared by every conn of that queue
+// through a registry with refcounting. The client polls its DOWN queue
+// (server-to-client frames), the server polls its UP queue
+// (client-to-server frames); every loop decodes each message, routes it to
+// the sink registered for its conn id, and deletes the message only after
+// the sink accepted it, so a crash between receive and handoff redelivers
+// the frame instead of losing it. The visibility timeout keeps two loops
+// from ever seeing the same message, and a loop blocked in a long poll
+// cannot blind the others.
 package ymq
 
 import (
@@ -87,10 +89,12 @@ func (p *poller) dropPauseLocked(s *connSink) {
 	s.paused = false
 	p.pauseRefs--
 	if p.pauseRefs <= 0 {
-		select {
-		case p.resume <- struct{}{}:
-		default:
-		}
+		// Broadcast: close the current resume channel and replace it, so
+		// every loop parked on the pause gate wakes and re-checks the
+		// refcount. A single send would wake one loop and leave the others
+		// parked forever with no pause left to wait for.
+		close(p.resume)
+		p.resume = make(chan struct{})
 	}
 }
 
@@ -129,9 +133,22 @@ const (
 	// the fake returns at once and the loop may spin.
 	pollerEmptyWait = 20 * time.Millisecond
 	// pollerBackoffBase and pollerBackoffMax bound the exponential backoff
-	// after a failed receive: 1s doubling to 60s.
+	// after a failed receive: 1s doubling to 10s. The cap stays low because
+	// the queue is the transport link: a poller that backs off for a minute
+	// is an outage of every conn behind it, not a courtesy to the service.
 	pollerBackoffBase = time.Second
-	pollerBackoffMax  = 60 * time.Second
+	pollerBackoffMax  = 10 * time.Second
+	// pollerLoops is the number of concurrent long polls per poller and
+	// pollerStagger the phase shift between their first polls. A single long
+	// poll can miss a frame that arrives right after the request was issued:
+	// the service holds the request until the wait expires and the frame
+	// sits unseen for up to the whole 20s wait. Two loops, staggered by half
+	// the wait, keep a fresh poll issuing about every 10s, so a waiting
+	// frame is picked up within half the wait in the worst case. This is
+	// still one poller per queue per process: both loops route through the
+	// same sink registry and share the pause refcount.
+	pollerLoops   = 2
+	pollerStagger = pollerWaitSeconds * time.Second / 2
 	// warnReceiveCount is the ApproximateReceiveCount at which a message is
 	// reported as coming back too often.
 	warnReceiveCount = 5
@@ -154,14 +171,20 @@ type poller struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
+	// loopsAlive is the number of receive loops still running; the last one
+	// to leave closes done, so release waits for every loop. It is set
+	// before the loops start and never changes after.
+	loopsAlive int
 
-	// Test tunables: the long poll, the visibility, the empty-batch pace
-	// and the backoff curve. Set right after getPoller returns.
+	// Test tunables: the long poll, the visibility, the empty-batch pace,
+	// the backoff curve and the stagger between the loops. Set right after
+	// getPoller returns.
 	waitSeconds    int32
 	visibilitySecs int32
 	emptyWait      time.Duration
 	backoffBase    time.Duration
 	backoffMax     time.Duration
+	staggerStep    time.Duration
 
 	mu        sync.Mutex
 	refs      int
@@ -205,16 +228,20 @@ func getPoller(key pollerKey, client QueueClient, queueURL string, cfg *Config, 
 		cancel:         cancel,
 		done:           make(chan struct{}),
 		sinks:          make(map[[16]byte]frameSink),
-		resume:         make(chan struct{}, 1),
+		resume:         make(chan struct{}),
 		refs:           1,
 		waitSeconds:    pollerWaitSeconds,
 		visibilitySecs: pollerVisibilitySecs,
 		emptyWait:      pollerEmptyWait,
 		backoffBase:    pollerBackoffBase,
 		backoffMax:     pollerBackoffMax,
+		staggerStep:    pollerStagger,
+		loopsAlive:     pollerLoops,
 	}
 	pollerRegistry.m[key] = p
-	go p.loop()
+	for i := range pollerLoops {
+		go p.loop(i)
+	}
 	return p
 }
 
@@ -282,27 +309,80 @@ func connIDTag(id [16]byte) string {
 	return fmt.Sprintf("%x", id[:])
 }
 
+// loopDone is the last act of one receive loop: the last loop to leave
+// closes done, so release waits for every loop.
+func (p *poller) loopDone() {
+	p.mu.Lock()
+	p.loopsAlive--
+	last := p.loopsAlive <= 0
+	p.mu.Unlock()
+	if last {
+		close(p.done)
+	}
+}
+
+// deferredStart holds loop i back by i stagger steps, so the loops' long
+// polls run out of phase: loops that issue at the same moments would all
+// miss a frame that arrives between two issues, and the frame would wait a
+// full wait on every loop. A true return means the poller was cancelled
+// during the hold.
+func (p *poller) deferredStart(i int) bool {
+	if i <= 0 {
+		return false
+	}
+	d := time.Duration(i) * p.staggerStep
+	if d <= 0 {
+		return false
+	}
+	errors.LogInfo(p.logCtx, "ymq: poller of ", p.queueURL, ": receive loop ", i,
+		" starts ", d, " late to keep its long polls out of phase with loop 0")
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-p.ctx.Done():
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
 // loop receives until the poller's context is cancelled: long poll, decode,
 // route, delete after handoff, exponential backoff on errors, pause while
-// any conn asks for it.
-func (p *poller) loop() {
-	defer close(p.done)
+// any conn asks for it. pollerLoops copies of it run per poller, each with
+// its own backoff curve; they share the sinks, the pause refcount and the
+// resume broadcast.
+func (p *poller) loop(i int) {
+	defer p.loopDone()
+	if p.deferredStart(i) {
+		return
+	}
+	errors.LogInfo(p.logCtx, "ymq: poller of ", p.queueURL, ": receive loop ", i, " started")
+	defer errors.LogDebug(p.logCtx, "ymq: poller of ", p.queueURL, ": receive loop ", i, " stopped")
+
 	backoff := p.backoffBase
+	pauseLogged := false
 	for {
 		p.mu.Lock()
 		paused := p.pauseRefs > 0
+		ch := p.resume
 		p.mu.Unlock()
 		if paused {
+			if !pauseLogged {
+				pauseLogged = true
+				errors.LogInfo(p.logCtx, "ymq: poller of ", p.queueURL, ": paused, a conn is over its reorder cap")
+			}
 			select {
 			case <-p.ctx.Done():
 				return
-			case <-p.resume:
+			case <-ch:
 			}
 			continue
 		}
+		pauseLogged = false
 
 		start := time.Now()
 		msgs, err := p.client.ReceiveMessage(p.ctx, p.queueURL, pollerMaxMessages, p.waitSeconds, p.visibilitySecs)
+		dur := time.Since(start)
 		p.receiveCalls.Add(1)
 		if err != nil {
 			if p.ctx.Err() != nil {
@@ -310,8 +390,10 @@ func (p *poller) loop() {
 			}
 			p.mu.Lock()
 			p.backoffN++
+			streak := p.backoffN
 			p.mu.Unlock()
-			errors.LogWarningInner(p.logCtx, err, "ymq: poller of ", p.queueURL, ": receive failed, backing off")
+			errors.LogWarningInner(p.logCtx, err, "ymq: poller of ", p.queueURL, ": receive failed after ", dur,
+				", backing off ", backoff, " (error streak ", streak, ")")
 			t := time.NewTimer(backoff)
 			select {
 			case <-p.ctx.Done():
@@ -326,6 +408,12 @@ func (p *poller) loop() {
 		p.mu.Lock()
 		p.backoffN = 0
 		p.mu.Unlock()
+
+		// The receive cadence line at info: with the duration it shows when
+		// the request was issued and how long the service held it, which is
+		// exactly the window a frame can sit unseen in.
+		errors.LogInfo(p.logCtx, "ymq: poller of ", p.queueURL, ": receive returned ", len(msgs),
+			" message(s) in ", dur.Milliseconds(), " ms")
 
 		if len(msgs) == 0 {
 			// The service answered much sooner than the long poll it was

@@ -89,7 +89,7 @@ func registeredPoller(queueURL string) *poller {
 
 // newTestPoller builds a poller outside the registry with fast tunables.
 // The caller configures sinks and hooks first and then starts the loop
-// with `go p.loop()`.
+// with `go p.loop(0)`.
 func newTestPoller(client QueueClient, queueURL string, inDir byte) *poller {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &poller{
@@ -101,12 +101,14 @@ func newTestPoller(client QueueClient, queueURL string, inDir byte) *poller {
 		cancel:         cancel,
 		done:           make(chan struct{}),
 		sinks:          make(map[[16]byte]frameSink),
-		resume:         make(chan struct{}, 1),
+		resume:         make(chan struct{}),
 		refs:           1,
 		waitSeconds:    pollerWaitSeconds,
 		visibilitySecs: pollerVisibilitySecs,
 		backoffBase:    5 * time.Millisecond,
 		backoffMax:     20 * time.Millisecond,
+		staggerStep:    0,
+		loopsAlive:     1,
 	}
 }
 
@@ -467,7 +469,7 @@ func TestPollerBackoff(t *testing.T) {
 	defer p.release()
 
 	fake.FailNextReceive = xerrors.New("receive broken")
-	go p.loop()
+	go p.loop(0)
 	waitUntil(t, "backoff count to grow", func() bool { return p.backoffCount() == 1 })
 
 	fake.FailNextReceive = nil
@@ -499,7 +501,7 @@ func TestPauseResume(t *testing.T) {
 	if !p.register(id, sink) {
 		t.Fatal("register of a fresh id failed")
 	}
-	go p.loop()
+	go p.loop(0)
 
 	// A frame beyond the reorder cap pauses the poller; it is consumed and
 	// deleted as pending.
@@ -794,7 +796,7 @@ func TestDeleteAfterHandoff(t *testing.T) {
 	if !p.register(id, sink) {
 		t.Fatal("register of a fresh id failed")
 	}
-	go p.loop()
+	go p.loop(0)
 
 	good1, err := Encode(dataFrame(id, DirClientToServer, 0, payloadOf(t, 16, 1)))
 	if err != nil {

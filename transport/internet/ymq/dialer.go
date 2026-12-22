@@ -96,10 +96,14 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 		ctx = context.Background()
 	}
 	clientCfg := clientConfigOf(cfg)
+	resolveAt := time.Now()
 	queues, err := resolveQueuesFor(ctx, cfg, clientCfg, streamSettings)
 	if err != nil {
 		return nil, err
 	}
+	// The provisioning's own lines name the queues; this line carries the
+	// cost of resolving them, part of the first dial's latency.
+	errors.LogInfo(ctx, "ymq: dial: queues resolved in ", time.Since(resolveAt).Milliseconds(), " ms")
 	client, err := newQueueClientFn(ctx, clientCfg, streamSettings)
 	if err != nil {
 		return nil, errors.New("ymq: failed to build the queue client").Base(err)
@@ -132,11 +136,14 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			return nil, errors.New("ymq: failed to send SYN").Base(err)
 		}
 
+		synSentAt := time.Now()
+		errors.LogInfo(ctx, "ymq: SYN sent for conn ", connIDTag(id), ", waiting for the SYN-ACK")
 		synAck := false
 		timer := time.NewTimer(synAckTimeout)
 		select {
 		case <-sink.syn:
 			synAck = true
+			errors.LogInfo(ctx, "ymq: SYN-ACK for conn ", connIDTag(id), " after ", time.Since(synSentAt).Milliseconds(), " ms")
 		case <-ctx.Done():
 		case <-timer.C:
 		}
