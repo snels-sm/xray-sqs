@@ -102,6 +102,18 @@ type QueueClient interface {
 // its connections close when ctx is done, so callers pass the context that
 // owns the transport's lifetime, not one per request.
 func NewQueueClient(ctx context.Context, cfg ClientConfig, streamSettings *internet.MemoryStreamConfig) (QueueClient, error) {
+	q, err := newSqsQueue(ctx, cfg, streamSettings)
+	if err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
+// newSqsQueue validates cfg and builds the sqsQueue. It is the one place the
+// raw SQS client is constructed: the admin client of provisioning
+// (sqs_admin.go) takes its client from here, so both share the validation,
+// the endpoint and the HTTP pool.
+func newSqsQueue(ctx context.Context, cfg ClientConfig, streamSettings *internet.MemoryStreamConfig) (*sqsQueue, error) {
 	if cfg.AccessKey == "" {
 		return nil, errors.New("ymq needs an accessKey, the key id of the service account")
 	}
