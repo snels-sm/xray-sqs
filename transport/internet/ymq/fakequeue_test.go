@@ -30,6 +30,7 @@ type fakeMsg struct {
 //   - DropNext loses the sent bodies: the call succeeds, the queue stays
 //     empty.
 //   - FailNextSend makes the next send fail with that error.
+//   - FailNextReceive makes the next ReceiveMessage fail with that error.
 //
 // OnSend runs after the bodies of a send are in the queue, once per body,
 // while no lock of the fake is held; it must not block. Now returns the time
@@ -47,6 +48,10 @@ type FakeQueue struct {
 	DropNext      bool
 	FailNextSend  error
 	OnSend        func(queueURL, body string)
+
+	// FailNextReceive is consumed by the next ReceiveMessage call, whether
+	// or not the queue had messages.
+	FailNextReceive error
 }
 
 // NewFakeQueue returns an empty fake whose clock is time.Now.
@@ -148,6 +153,13 @@ func (f *FakeQueue) SendMessageBatch(ctx context.Context, queueURL string, bodie
 func (f *FakeQueue) ReceiveMessage(ctx context.Context, queueURL string, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout int32) ([]Message, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	f.mu.Lock()
+	fail := f.FailNextReceive
+	f.FailNextReceive = nil
+	f.mu.Unlock()
+	if fail != nil {
+		return nil, fail
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

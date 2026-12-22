@@ -1,0 +1,865 @@
+package ymq
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	xerrors "github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/stat"
+)
+
+// stubAdmin stands in for the admin client: the tests resolve queue pairs
+// by URL with provision off, so no admin call ever happens.
+type stubAdmin struct{}
+
+func (stubAdmin) GetQueueUrl(context.Context, string) (string, error) {
+	return "", xerrors.New("stubAdmin: GetQueueUrl is not expected")
+}
+
+func (stubAdmin) GetQueueAttributes(context.Context, string, []string) (map[string]string, error) {
+	return map[string]string{attrRetention: "86400", attrVisibility: "30"}, nil
+}
+
+func (stubAdmin) CreateQueue(context.Context, string, map[string]string) (string, error) {
+	return "", xerrors.New("stubAdmin: CreateQueue is not expected")
+}
+
+func (stubAdmin) SetQueueAttributes(context.Context, string, map[string]string) error {
+	return nil
+}
+
+// swapSeams points the client and admin seams at the fake queue for the
+// length of the test.
+func swapSeams(t *testing.T, client QueueClient) {
+	t.Helper()
+	oldClient, oldAdmin := newQueueClientFn, newAdminClientFn
+	newQueueClientFn = func(ctx context.Context, cfg ClientConfig, ss *internet.MemoryStreamConfig) (QueueClient, error) {
+		return client, nil
+	}
+	newAdminClientFn = func(ctx context.Context, cfg ClientConfig, ss *internet.MemoryStreamConfig) (AdminClient, error) {
+		return stubAdmin{}, nil
+	}
+	t.Cleanup(func() { newQueueClientFn, newAdminClientFn = oldClient, oldAdmin })
+}
+
+func transportConfig() *Config {
+	return &Config{
+		Up:              "fake://up",
+		Down:            "fake://down",
+		Provision:       ProvisionOff,
+		SegmentBytes:    4096,
+		ReorderCapBytes: 65536,
+		SendConcurrency: 4,
+		GapTimeoutMs:    10000,
+		IdleTimeoutSecs: 60,
+	}
+}
+
+func streamSettingsOf(cfg *Config) *internet.MemoryStreamConfig {
+	return &internet.MemoryStreamConfig{ProtocolName: protocolName, ProtocolSettings: cfg}
+}
+
+func registryLen() int {
+	pollerRegistry.mu.Lock()
+	defer pollerRegistry.mu.Unlock()
+	return len(pollerRegistry.m)
+}
+
+// registeredPoller returns the poller of a queue URL, or nil.
+func registeredPoller(queueURL string) *poller {
+	pollerRegistry.mu.Lock()
+	defer pollerRegistry.mu.Unlock()
+	for key, p := range pollerRegistry.m {
+		if key.queueURL == queueURL {
+			return p
+		}
+	}
+	return nil
+}
+
+// newTestPoller builds a poller outside the registry with fast tunables.
+// The caller configures sinks and hooks first and then starts the loop
+// with `go p.loop()`.
+func newTestPoller(client QueueClient, queueURL string, inDir byte) *poller {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &poller{
+		client:         client,
+		queueURL:       queueURL,
+		inDir:          inDir,
+		logCtx:         context.Background(),
+		ctx:            ctx,
+		cancel:         cancel,
+		done:           make(chan struct{}),
+		sinks:          make(map[[16]byte]frameSink),
+		resume:         make(chan struct{}, 1),
+		refs:           1,
+		waitSeconds:    pollerWaitSeconds,
+		visibilitySecs: pollerVisibilitySecs,
+		backoffBase:    5 * time.Millisecond,
+		backoffMax:     20 * time.Millisecond,
+	}
+}
+
+// countingClient counts receives and deletes, so tests wait on counts
+// instead of sleeping.
+type countingClient struct {
+	QueueClient
+	receives atomic.Int64
+	deletes  atomic.Int64
+}
+
+func (c *countingClient) ReceiveMessage(ctx context.Context, queueURL string, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout int32) ([]Message, error) {
+	c.receives.Add(1)
+	return c.QueueClient.ReceiveMessage(ctx, queueURL, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout)
+}
+
+func (c *countingClient) DeleteMessageBatch(ctx context.Context, queueURL string, receiptHandles []string) error {
+	c.deletes.Add(1)
+	return c.QueueClient.DeleteMessageBatch(ctx, queueURL, receiptHandles)
+}
+
+// recordingSink consumes every body and remembers the poller's delete
+// count at each accept, proving deletion happens after handoff.
+type recordingSink struct {
+	mu       sync.Mutex
+	client   *countingClient
+	accepted int
+	atAccept []int64
+}
+
+func (s *recordingSink) accept(body string) bool {
+	s.mu.Lock()
+	s.accepted++
+	s.atAccept = append(s.atAccept, s.client.deletes.Load())
+	s.mu.Unlock()
+	return true
+}
+
+func (s *recordingSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.accepted
+}
+
+func (s *recordingSink) allDeletesAfterHandoff() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, n := range s.atAccept {
+		if n != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func captureConns(ch chan stat.Connection) internet.ConnHandler {
+	return func(c stat.Connection) { ch <- c }
+}
+
+// drainToReset reads a conn until it errors and expects errReset: a torn
+// conn may still hold payload bytes that were buffered before the tear.
+func drainToReset(t *testing.T, c *Conn, d time.Duration) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		b := make([]byte, 64)
+		for {
+			if _, err := c.Read(b); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+	select {
+	case err := <-done:
+		if err != errReset {
+			t.Fatalf("Read after teardown: got %v, want errReset", err)
+		}
+	case <-time.After(d):
+		t.Fatal("timed out waiting for the reader error")
+	}
+}
+
+func waitConn(t *testing.T, ch chan stat.Connection) stat.Connection {
+	t.Helper()
+	select {
+	case c := <-ch:
+		return c
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for a server conn")
+		return nil
+	}
+}
+
+// TestDialServeRoundTrip is the acceptance scenario of the todo: listener
+// and dialer through the public registries, a 64 KiB echo round trip in
+// 4 KiB writes, both sides' frames counted, the queues drained of every
+// frame the round trip produced.
+func TestDialServeRoundTrip(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	ss := streamSettingsOf(cfg)
+
+	serverConns := make(chan stat.Connection, 16)
+	listener, err := internet.ListenTCP(context.Background(), net.LocalHostIP, 443, ss, func(c stat.Connection) {
+		serverConns <- c
+		go func(c stat.Connection) {
+			defer c.Close()
+			echo := make([]byte, 65536)
+			n, err := io.ReadFull(c, echo)
+			if err != nil {
+				return
+			}
+			c.Write(echo[:n])
+		}(c)
+	})
+	if err != nil {
+		t.Fatalf("ListenTCP: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+
+	conn, err := internet.Dial(context.Background(), net.TCPDestination(net.LocalHostIP, 443), ss)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+
+	expected := make([]byte, 65536)
+	for i := range expected {
+		expected[i] = byte(i%251 + 1)
+	}
+	for start := 0; start < len(expected); start += 4096 {
+		if _, err := conn.Write(expected[start : start+4096]); err != nil {
+			t.Fatalf("Write at %d: %v", start, err)
+		}
+	}
+
+	got := make([]byte, len(expected))
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(conn, got)
+		readDone <- err
+	}()
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatalf("ReadFull of the echo: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out reading the echo")
+	}
+	if !bytes.Equal(got, expected) {
+		t.Fatal("the echo differs from what was sent")
+	}
+
+	sconn := waitConn(t, serverConns).(*Conn)
+	if sconn.Stats().FramesOut == 0 {
+		t.Fatal("the server conn sent no frames")
+	}
+	dc := conn.(*dialConn)
+	if dc.Stats().FramesOut == 0 {
+		t.Fatal("the client conn sent no frames")
+	}
+
+	// The server's FIN ends the client's reader without the client
+	// closing first, so the down queue is fully drained while the client
+	// poller is still alive.
+	if trailing := readUntilEOF(t, conn.(*dialConn).Conn, 5*time.Second); len(trailing) != 0 {
+		t.Fatalf("%d trailing bytes after the echo", len(trailing))
+	}
+
+	waitUntil(t, "both queues drained", func() bool {
+		return len(fake.Bodies(cfg.Up)) == 0 && len(fake.Bodies(cfg.Down)) == 0
+	})
+
+	conn.Close()
+	// Close's final flush runs on the pump goroutine: wait for the server
+	// conn to have consumed the FIN (SYN + 16 data + FIN) before judging
+	// the queue empty.
+	waitUntil(t, "the server conn to count the client FIN", func() bool {
+		return sconn.Stats().FramesIn >= 18
+	})
+	waitUntil(t, "up queue drained of the client FIN", func() bool {
+		return len(fake.Bodies(cfg.Up)) == 0
+	})
+
+	listener.Close()
+	// The client poller is gone, so the RSTs of the listener's shutdown
+	// are the only frames left anywhere; everything else was consumed and
+	// deleted.
+	if left := len(fake.Bodies(cfg.Up)); left != 0 {
+		t.Fatalf("the up queue holds %d frames after close", left)
+	}
+	for _, body := range fake.Bodies(cfg.Down) {
+		f, err := Decode(body)
+		if err != nil {
+			t.Fatalf("Decode of a leftover frame: %v", err)
+		}
+		if !f.RST {
+			t.Fatalf("the down queue holds a non-RST frame: %+v", f)
+		}
+	}
+	if registryLen() != 0 {
+		t.Fatalf("poller registry holds %d pollers after close", registryLen())
+	}
+}
+
+// TestDialNoServer dials with nobody serving the pair: the handshake fails
+// within the (shortened) SYN-ACK timeout, the SYN and the RST are on the
+// up queue, and the failed dial leaves no poller behind.
+func TestDialNoServer(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	oldTimeout := synAckTimeout
+	synAckTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { synAckTimeout = oldTimeout })
+
+	cfg := transportConfig()
+	conn, err := Dial(context.Background(), net.TCPDestination(net.LocalHostIP, 443), streamSettingsOf(cfg))
+	if err == nil || !strings.Contains(err.Error(), "no SYN-ACK from server within") {
+		t.Fatalf("Dial without a server: got %v, want the SYN-ACK timeout error", err)
+	}
+	if conn != nil {
+		t.Fatal("Dial returned a conn on failure")
+	}
+
+	var sawSyn, sawRST bool
+	for _, body := range fake.Bodies(cfg.Up) {
+		f, err := Decode(body)
+		if err != nil {
+			t.Fatalf("Decode of an up-queue body: %v", err)
+		}
+		if f.SYN && f.Dir == DirClientToServer {
+			sawSyn = true
+		}
+		if f.RST {
+			sawRST = true
+		}
+	}
+	if !sawSyn || !sawRST {
+		t.Fatalf("the up queue holds syn=%v rst=%v, want both", sawSyn, sawRST)
+	}
+	if registryLen() != 0 {
+		t.Fatalf("the failed dial left %d pollers registered", registryLen())
+	}
+}
+
+// TestDialNoServerCancel cancels the dial context during the SYN wait.
+func TestDialNoServerCancel(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	oldTimeout := synAckTimeout
+	synAckTimeout = 10 * time.Second
+	t.Cleanup(func() { synAckTimeout = oldTimeout })
+
+	cfg := transportConfig()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := Dial(ctx, net.TCPDestination(net.LocalHostIP, 443), streamSettingsOf(cfg))
+		done <- err
+	}()
+	waitUntil(t, "the dial to reach the handshake", func() bool { return registryLen() == 1 })
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil || !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled dial: got %v, want an error wrapping context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the cancelled dial did not return")
+	}
+	waitUntil(t, "registry empty after the cancelled dial", func() bool {
+		return registryLen() == 0
+	})
+}
+
+// TestServeUnknownNonSynDropped posts a data frame and a garbage body for
+// conns nobody opened: no conn may be created and both messages must be
+// deleted.
+func TestServeUnknownNonSynDropped(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	serverConns := make(chan stat.Connection, 4)
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+
+	stray, err := Encode(dataFrame(testID(9), DirClientToServer, 0, []byte("stray")))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if err := fake.SendMessage(context.Background(), cfg.Up, stray); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	if err := fake.SendMessage(context.Background(), cfg.Up, "not a frame at all"); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	waitUntil(t, "both stray messages deleted", func() bool {
+		return len(fake.Bodies(cfg.Up)) == 0
+	})
+	select {
+	case c := <-serverConns:
+		t.Fatalf("a stray frame opened a conn: %v", c)
+	default:
+	}
+	listener.Close()
+}
+
+// TestServeSynPayloadDelivered opens a server conn with a SYN that carries
+// the stream's first payload and expects those bytes to be the first read.
+func TestServeSynPayloadDelivered(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	serverConns := make(chan stat.Connection, 1)
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+
+	payload := []byte("hello over a ymq syn")
+	id := testID(4)
+	syn, err := Encode(&Frame{SYN: true, Dir: DirClientToServer, ConnID: id, Off: 0, Payload: payload})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if err := fake.SendMessage(context.Background(), cfg.Up, syn); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	sconn := waitConn(t, serverConns).(*Conn)
+	if got := readN(t, sconn, len(payload), 2*time.Second); !bytes.Equal(got, payload) {
+		t.Fatalf("the SYN payload arrived as %q, want %q", got, payload)
+	}
+	waitUntil(t, "SYN-ACK on the down queue", func() bool {
+		for _, body := range fake.Bodies(cfg.Down) {
+			f, err := Decode(body)
+			if err == nil && f.SYN && f.Dir == DirServerToClient && f.ConnID == id {
+				return true
+			}
+		}
+		return false
+	})
+	listener.Close()
+}
+
+// TestPollerBackoff fails a receive through the fake's hook and expects
+// the backoff count to grow and then reset after the error is cleared.
+func TestPollerBackoff(t *testing.T) {
+	fake := NewFakeQueue()
+	cc := &countingClient{QueueClient: fake}
+	p := newTestPoller(cc, "fake://up", DirClientToServer)
+	defer p.release()
+
+	fake.FailNextReceive = xerrors.New("receive broken")
+	go p.loop()
+	waitUntil(t, "backoff count to grow", func() bool { return p.backoffCount() == 1 })
+
+	fake.FailNextReceive = nil
+	waitUntil(t, "backoff to reset after a success", func() bool {
+		return p.backoffCount() == 0 && p.receiveCalls.Load() >= 2
+	})
+}
+
+// TestPauseResume pauses the poller through a conn at its reorder cap and
+// expects the receive count to stay flat until the conn is gone.
+func TestPauseResume(t *testing.T) {
+	fake := NewFakeQueue()
+	cc := &countingClient{QueueClient: fake}
+	p := newTestPoller(cc, "fake://up", DirClientToServer)
+	defer p.release()
+
+	cfg := &Config{
+		SegmentBytes:    4096,
+		ReorderCapBytes: 1024,
+		GapTimeoutMs:    10000,
+		IdleTimeoutSecs: 60,
+	}
+	id := testID(7)
+	send := newSentLog()
+	conn := NewConn(context.Background(), id, DirServerToClient, cfg, send.send, context.Background())
+	t.Cleanup(func() { conn.Close() })
+	sink := &connSink{p: p, conn: conn}
+	conn.SetPauseCallbacks(sink.onPause, sink.onResume)
+	if !p.register(id, sink) {
+		t.Fatal("register of a fresh id failed")
+	}
+	go p.loop()
+
+	// A frame beyond the reorder cap pauses the poller; it is consumed and
+	// deleted as pending.
+	past, err := Encode(dataFrame(id, DirClientToServer, 8192, payloadOf(t, 512, 1)))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if err := fake.SendMessage(context.Background(), "fake://up", past); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	waitUntil(t, "the poller to pause", func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.pauseRefs == 1
+	})
+	n := cc.receives.Load()
+
+	// While paused the loop must not call ReceiveMessage: the missing head
+	// frame stays in the queue and the receive count stays flat.
+	head, err := Encode(dataFrame(id, DirClientToServer, 0, payloadOf(t, 512, 2)))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if err := fake.SendMessage(context.Background(), "fake://up", head); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	flat := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(flat) {
+		if got := cc.receives.Load(); got != n {
+			t.Fatalf("the poller received while paused: %d -> %d", n, got)
+		}
+		runtime.Gosched()
+	}
+	if conn.Stats().BytesIn != 0 {
+		t.Fatalf("%d bytes were delivered while paused", conn.Stats().BytesIn)
+	}
+
+	// Unregistering the paused conn releases the poller; the head frame is
+	// then received and deleted as unknown.
+	p.unregister(id)
+	waitUntil(t, "the poller to resume receiving", func() bool {
+		return cc.receives.Load() > n
+	})
+	waitUntil(t, "the head frame to be deleted", func() bool {
+		return len(fake.Bodies("fake://up")) == 0
+	})
+	if conn.Stats().BytesIn != 0 {
+		t.Fatal("the head frame reached the unregistered conn")
+	}
+}
+
+// TestListenerClose closes a listener with two live server conns: they are
+// torn down, RSTs go out, the poller is released and a second Close is a
+// no-op.
+func TestListenerClose(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	serverConns := make(chan stat.Connection, 4)
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+
+	payload := payloadOf(t, 8, 3)
+	for _, seed := range []byte{1, 2} {
+		id := testID(seed)
+		syn, err := Encode(&Frame{SYN: true, Dir: DirClientToServer, ConnID: id, Off: 0, Payload: payload})
+		if err != nil {
+			t.Fatalf("Encode: %v", err)
+		}
+		if err := fake.SendMessage(context.Background(), cfg.Up, syn); err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+	}
+	a := waitConn(t, serverConns).(*Conn)
+	b := waitConn(t, serverConns).(*Conn)
+
+	if err := listener.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+
+	drainToReset(t, a, 2*time.Second)
+	drainToReset(t, b, 2*time.Second)
+
+	rsts := 0
+	for _, body := range fake.Bodies(cfg.Down) {
+		f, err := Decode(body)
+		if err != nil {
+			t.Fatalf("Decode of a down-queue body: %v", err)
+		}
+		if f.RST {
+			rsts++
+		}
+	}
+	if rsts != 2 {
+		t.Fatalf("the down queue holds %d RSTs, want 2", rsts)
+	}
+	if registryLen() != 0 {
+		t.Fatalf("the closed listener left %d pollers registered", registryLen())
+	}
+	l := listener.(*Listener)
+	select {
+	case <-l.poller.done:
+	default:
+		t.Fatal("the released poller's loop is still running")
+	}
+}
+
+// TestClosePropagation walks the close matrix over live pairs: a client
+// close ends the server reader, a server close ends the client reader, and
+// the listener's shutdown RST errors the client.
+func TestClosePropagation(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	serverConns := make(chan stat.Connection, 4)
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+
+	dial := func() (*dialConn, *Conn) {
+		t.Helper()
+		conn, err := Dial(context.Background(), net.TCPDestination(net.LocalHostIP, 443), streamSettingsOf(cfg))
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		return conn.(*dialConn), waitConn(t, serverConns).(*Conn)
+	}
+
+	// Client close: the server reader drains to EOF.
+	c1, s1 := dial()
+	c1.Close()
+	readUntilEOF(t, s1, 2*time.Second)
+
+	// Server close: the client reader drains to EOF.
+	c2, s2 := dial()
+	s2.Close()
+	readUntilEOF(t, c2.Conn, 2*time.Second)
+
+	// Listener shutdown: the RST errors the client reader.
+	c3, _ := dial()
+	listener.Close()
+	readReset(t, c3.Conn, 2*time.Second)
+
+	c1.Close()
+	c2.Close()
+	c3.Close()
+	if p := registeredPoller("fake://down"); p != nil {
+		t.Fatal("a client poller survived its conns")
+	}
+}
+
+// TestDuplicateSynOnLiveConn posts a second SYN for a conn the listener
+// already opened: it is forwarded to the live conn, not a second conn.
+func TestDuplicateSynOnLiveConn(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	serverConns := make(chan stat.Connection, 4)
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+
+	id := testID(3)
+	first, err := Encode(&Frame{SYN: true, Dir: DirClientToServer, ConnID: id, Off: 0})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	second, err := Encode(&Frame{SYN: true, Dir: DirClientToServer, ConnID: id, Off: 0, Payload: []byte("dup")})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if err := fake.SendMessage(context.Background(), cfg.Up, first); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	sconn := waitConn(t, serverConns).(*Conn)
+	if err := fake.SendMessage(context.Background(), cfg.Up, second); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	if got := readN(t, sconn, 3, 2*time.Second); string(got) != "dup" {
+		t.Fatalf("the duplicate SYN's payload arrived as %q, want %q", got, "dup")
+	}
+	waitUntil(t, "the duplicate SYN to be deleted", func() bool {
+		return len(fake.Bodies(cfg.Up)) == 0
+	})
+	select {
+	case c := <-serverConns:
+		t.Fatalf("the duplicate SYN opened a second conn: %v", c)
+	default:
+	}
+	listener.Close()
+}
+
+// TestRegistryRefcount dials twice and expects one shared poller with two
+// references, which stops and leaves the registry once both conns close.
+func TestRegistryRefcount(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	ss := streamSettingsOf(cfg)
+	serverConns := make(chan stat.Connection, 4)
+	listener, err := internet.ListenTCP(context.Background(), net.LocalHostIP, 443, ss, captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("ListenTCP: %v", err)
+	}
+	t.Cleanup(func() { listener.Close() })
+
+	type dialResult struct {
+		conn *dialConn
+		err  error
+	}
+	dials := make(chan dialResult, 2)
+	for range 2 {
+		go func() {
+			conn, err := Dial(context.Background(), net.TCPDestination(net.LocalHostIP, 443), ss)
+			if err != nil {
+				dials <- dialResult{err: err}
+				return
+			}
+			dials <- dialResult{conn: conn.(*dialConn)}
+		}()
+	}
+	var conns [2]*dialConn
+	for i := range conns {
+		select {
+		case r := <-dials:
+			if r.err != nil {
+				t.Fatalf("Dial: %v", r.err)
+			}
+			conns[i] = r.conn
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for a dial")
+		}
+	}
+	waitConn(t, serverConns)
+	waitConn(t, serverConns)
+
+	p := registeredPoller("fake://down")
+	if p == nil {
+		t.Fatal("no client poller registered")
+	}
+	p.mu.Lock()
+	refs := p.refs
+	p.mu.Unlock()
+	if refs != 2 {
+		t.Fatalf("the client poller has %d references, want 2", refs)
+	}
+
+	conns[0].Close()
+	p.mu.Lock()
+	refs = p.refs
+	p.mu.Unlock()
+	if refs != 1 {
+		t.Fatalf("one close left %d references, want 1", refs)
+	}
+	conns[1].Close()
+
+	waitUntil(t, "the client poller to leave the registry", func() bool {
+		return registeredPoller("fake://down") == nil
+	})
+	select {
+	case <-p.done:
+	default:
+		t.Fatal("the removed poller's loop is still running")
+	}
+	listener.Close()
+	if registryLen() != 0 {
+		t.Fatalf("the registry holds %d pollers after everything closed", registryLen())
+	}
+}
+
+// TestDeleteAfterHandoff expects the delete calls to come after the sinks
+// accepted, one batch at a time, with undecodable and wrong-direction
+// frames deleted without reaching a sink.
+func TestDeleteAfterHandoff(t *testing.T) {
+	fake := NewFakeQueue()
+	cc := &countingClient{QueueClient: fake}
+	p := newTestPoller(cc, "fake://up", DirClientToServer)
+	defer p.release()
+
+	sink := &recordingSink{client: cc}
+	id := testID(5)
+	if !p.register(id, sink) {
+		t.Fatal("register of a fresh id failed")
+	}
+	go p.loop()
+
+	good1, err := Encode(dataFrame(id, DirClientToServer, 0, payloadOf(t, 16, 1)))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	good2, err := Encode(dataFrame(id, DirClientToServer, 16, payloadOf(t, 16, 2)))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	backwards, err := Encode(dataFrame(id, DirServerToClient, 32, payloadOf(t, 16, 3)))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	for _, body := range []string{good1, good2, "not a frame", backwards} {
+		if err := fake.SendMessage(context.Background(), "fake://up", body); err != nil {
+			t.Fatalf("SendMessage: %v", err)
+		}
+	}
+
+	waitUntil(t, "both good frames to be accepted", func() bool {
+		return sink.count() == 2
+	})
+	waitUntil(t, "the deletes to happen", func() bool {
+		return cc.deletes.Load() >= 1
+	})
+	if !sink.allDeletesAfterHandoff() {
+		t.Fatal("a message was deleted before its sink accepted it")
+	}
+	waitUntil(t, "all four messages to be deleted", func() bool {
+		return len(fake.Bodies("fake://up")) == 0
+	})
+}
+
+// TestRegistration checks that the transport resolves in the internet
+// registries: the config creator produces the ymq config, and the dialer
+// and listener are dispatchable, so the failure of a served-less dial is
+// the handshake and not a missing registration.
+func TestRegistration(t *testing.T) {
+	v, err := internet.CreateTransportConfig(protocolName)
+	if err != nil {
+		t.Fatalf("CreateTransportConfig: %v", err)
+	}
+	if _, ok := v.(*Config); !ok {
+		t.Fatalf("the config creator produced %T, want *Config", v)
+	}
+
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	oldTimeout := synAckTimeout
+	synAckTimeout = 30 * time.Millisecond
+	t.Cleanup(func() { synAckTimeout = oldTimeout })
+
+	cfg := transportConfig()
+	ss := streamSettingsOf(cfg)
+	_, err = internet.Dial(context.Background(), net.TCPDestination(net.LocalHostIP, 443), ss)
+	if err == nil || !strings.Contains(err.Error(), "no SYN-ACK") {
+		t.Fatalf("internet.Dial with ymq settings: got %v, want the handshake failure", err)
+	}
+
+	listener, err := internet.ListenTCP(context.Background(), net.LocalHostIP, 443, ss, func(stat.Connection) {})
+	if err != nil {
+		t.Fatalf("internet.ListenTCP with ymq settings: %v", err)
+	}
+	listener.Close()
+	if registryLen() != 0 {
+		t.Fatalf("the registry holds %d pollers after close", registryLen())
+	}
+}
