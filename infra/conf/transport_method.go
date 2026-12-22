@@ -32,6 +32,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet/tcp"
 	"github.com/xtls/xray-core/transport/internet/websocket"
 	"github.com/xtls/xray-core/transport/internet/xdrive"
+	"github.com/xtls/xray-core/transport/internet/ymq"
 	"golang.org/x/net/http/httpguts"
 	"google.golang.org/protobuf/proto"
 )
@@ -1088,4 +1089,87 @@ func (c *XDriveConfig) Build() (proto.Message, error) {
 		}
 	}
 	return config, nil
+}
+
+type YMQConfig struct {
+	Up              string `json:"up"`
+	Down            string `json:"down"`
+	Endpoint        string `json:"endpoint"`
+	Region          string `json:"region"`
+	AccessKey       string `json:"accessKey"`
+	SecretKey       string `json:"secretKey"`
+	SegmentBytes    int32  `json:"segmentBytes"`
+	FlushIntervalMs int32  `json:"flushIntervalMs"`
+	SendConcurrency int32  `json:"sendConcurrency"`
+	ReorderCapBytes int32  `json:"reorderCapBytes"`
+	GapTimeoutMs    int32  `json:"gapTimeoutMs"`
+	IdleTimeoutSecs int32  `json:"idleTimeoutSecs"`
+	Compression     string `json:"compression"`
+	Provision       string `json:"provision"`
+	RetentionSecs   int64  `json:"retentionSecs"`
+}
+
+// Build implements Buildable. Empty strings and zero numbers are passed through as
+// they are: the getters of the ymq Config own the defaults.
+func (c *YMQConfig) Build() (proto.Message, error) {
+	if c.Up == "" || c.Down == "" {
+		return nil, errors.New(`ymq needs both "up" and "down" queue references`)
+	}
+	switch c.Compression {
+	case "", ymq.CompressionNone, ymq.CompressionFlate:
+	default:
+		return nil, errors.New(`unknown "compression": "`, c.Compression, `", use "none" or "flate"`)
+	}
+	switch c.Provision {
+	case "", ymq.ProvisionEnsure, ymq.ProvisionWarn, ymq.ProvisionOff:
+	default:
+		return nil, errors.New(`unknown "provision": "`, c.Provision, `", use "ensure", "warn" or "off"`)
+	}
+	if c.Endpoint != "" {
+		u, err := url.Parse(c.Endpoint)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
+			return nil, errors.New(`"endpoint" must be an https:// URL`)
+		}
+	}
+	if c.Region != "" && strings.TrimSpace(c.Region) == "" {
+		return nil, errors.New(`"region" must not be blank`)
+	}
+	if c.SegmentBytes < 0 || c.SegmentBytes > ymq.MaxPayload {
+		return nil, errors.New(`"segmentBytes" must be between 1 and `, ymq.MaxPayload, `, or 0 for the default`)
+	}
+	if c.FlushIntervalMs < 0 {
+		return nil, errors.New(`"flushIntervalMs" must not be negative`)
+	}
+	if c.SendConcurrency < 0 {
+		return nil, errors.New(`"sendConcurrency" must be at least 1, or 0 for the default`)
+	}
+	if c.ReorderCapBytes != 0 && c.ReorderCapBytes < ymq.MaxPayload {
+		return nil, errors.New(`"reorderCapBytes" must be at least `, ymq.MaxPayload, `, or 0 for the default`)
+	}
+	if c.GapTimeoutMs < 0 {
+		return nil, errors.New(`"gapTimeoutMs" must be at least 1, or 0 for the default`)
+	}
+	if c.IdleTimeoutSecs < 0 {
+		return nil, errors.New(`"idleTimeoutSecs" must be at least 1, or 0 for the default`)
+	}
+	if c.RetentionSecs != 0 && (c.RetentionSecs < 60 || c.RetentionSecs > 1209600) {
+		return nil, errors.New(`"retentionSecs" must be between 60 and 1209600, or 0 for the default`)
+	}
+	return &ymq.Config{
+		Up:              c.Up,
+		Down:            c.Down,
+		Endpoint:        c.Endpoint,
+		Region:          c.Region,
+		AccessKey:       c.AccessKey,
+		SecretKey:       c.SecretKey,
+		SegmentBytes:    c.SegmentBytes,
+		FlushIntervalMs: c.FlushIntervalMs,
+		SendConcurrency: c.SendConcurrency,
+		ReorderCapBytes: c.ReorderCapBytes,
+		GapTimeoutMs:    c.GapTimeoutMs,
+		IdleTimeoutSecs: c.IdleTimeoutSecs,
+		Compression:     c.Compression,
+		Provision:       c.Provision,
+		RetentionSecs:   c.RetentionSecs,
+	}, nil
 }

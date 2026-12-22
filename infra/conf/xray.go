@@ -196,6 +196,9 @@ func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
 	if err := validateXDrive(ts, receiverSettings.StreamSettings, receiverSettings.PortList); err != nil {
 		return nil, err
 	}
+	if err := validateYMQ(ts, receiverSettings.StreamSettings, receiverSettings.PortList); err != nil {
+		return nil, err
+	}
 
 	return &core.InboundHandlerConfig{
 		Tag:              c.Tag,
@@ -303,6 +306,59 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, pl *net.PortLis
 	return nil
 }
 
+// validateYMQ allows only encrypted VLESS on ymq, with native multiplex on every client connection.
+func validateYMQ(ts proto.Message, ss *internet.StreamConfig, pl *net.PortList) error {
+	if ss == nil || ss.ProtocolName != "ymq" {
+		return nil
+	}
+	switch c := ts.(type) {
+	case *outbound.Config:
+		a, err := c.Vnext.User.Account.GetInstance()
+		if err != nil {
+			return err
+		}
+		account := a.(*vless.Account)
+		if account.Flow != "" {
+			return errors.New(`the ymq transport doesn't support VLESS "flow"`)
+		}
+		if account.Encryption == "none" {
+			return errors.New(`the ymq transport needs VLESS "encryption", run "xray vlessenc" to get one`)
+		}
+		// Reverse opens its own multiplexed connection.
+		if account.Reverse == nil {
+			if c.Multiplex == nil {
+				c.Multiplex = &vless.Multiplex{Concurrency: 128}
+			}
+			if c.Multiplex.XudpProxyUDP443 == "skip" {
+				return errors.New(`the ymq transport does not support "xudpProxyUDP443":"skip"`)
+			}
+		}
+		if account.Testpre != 0 {
+			return errors.New(`the ymq transport doesn't support VLESS "testpre"`)
+		}
+	case *inbound.Config:
+		if c.Decryption == "none" {
+			return errors.New(`the ymq transport needs VLESS "decryption", run "xray vlessenc" to get one`)
+		}
+		for _, user := range c.Users {
+			a, err := user.Account.GetInstance()
+			if err != nil {
+				return err
+			}
+			if a.(*vless.Account).Flow != "" {
+				return errors.New(`the ymq transport doesn't support VLESS "flow"`)
+			}
+		}
+		// every port would run its own poller on the same queues, and each of them would accept the same session
+		if pl != nil && len(pl.Ports()) != 1 {
+			return errors.New("the ymq transport can only listen on one port")
+		}
+	default:
+		return errors.New("the ymq transport can only be used by VLESS")
+	}
+	return nil
+}
+
 // Build implements Buildable.
 func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 	if c.ProxySettings != nil {
@@ -383,6 +439,9 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		}
 	}
 	if err := validateXDrive(ts, senderSettings.StreamSettings, nil); err != nil {
+		return nil, err
+	}
+	if err := validateYMQ(ts, senderSettings.StreamSettings, nil); err != nil {
 		return nil, err
 	}
 	if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {

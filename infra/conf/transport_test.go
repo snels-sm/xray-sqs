@@ -7,10 +7,13 @@ import (
 
 	"github.com/xtls/xray-core/common/log"
 	. "github.com/xtls/xray-core/infra/conf"
+	"github.com/xtls/xray-core/proxy/vless"
+	"github.com/xtls/xray-core/proxy/vless/outbound"
 	"github.com/xtls/xray-core/transport/internet"
 	finalmaskcustom "github.com/xtls/xray-core/transport/internet/finalmask/header/custom"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
 	"github.com/xtls/xray-core/transport/internet/xdrive"
+	"github.com/xtls/xray-core/transport/internet/ymq"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -630,5 +633,245 @@ func TestXDriveXmux(t *testing.T) {
 	}
 	if _, err := config.Build(); err == nil {
 		t.Error("Build accepted maxConnections with maxConcurrency")
+	}
+}
+
+const (
+	ymqStream = `"streamSettings": {"network": "ymq", "ymqSettings": {"up": "https://example.invalid/up", "down": "https://example.invalid/down", "accessKey": "a", "secretKey": "b"}}`
+	ymqVless  = `"protocol": "vless", "settings": {` + xdriveServer + `, ` + xdriveEnc
+)
+
+// ymqBuilt builds a StreamConfig with the given ymqSettings and returns the ymq Config
+// after its real round trip through the typed message.
+func ymqBuilt(t *testing.T, settings string) *ymq.Config {
+	t.Helper()
+	config := new(StreamConfig)
+	if err := json.Unmarshal([]byte(`{"method": "ymq", "ymqSettings": `+settings+`}`), config); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	built, err := config.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if built.ProtocolName != "ymq" {
+		t.Fatalf("ProtocolName is %q, want %q", built.ProtocolName, "ymq")
+	}
+	if len(built.TransportSettings) != 1 || built.TransportSettings[0].ProtocolName != "ymq" {
+		t.Fatalf("TransportSettings is %v, want a single ymq entry", built.TransportSettings)
+	}
+	s, err := built.TransportSettings[0].Settings.GetInstance()
+	if err != nil {
+		t.Fatalf("GetInstance: %v", err)
+	}
+	return s.(*ymq.Config)
+}
+
+func TestYMQStreamConfig(t *testing.T) {
+	got := ymqBuilt(t, `{"up": "https://example.invalid/up", "down": "test-queue-down", "endpoint": "https://message-queue.api.cloud.yandex.net", "region": "ru-central1", "accessKey": "a", "secretKey": "b", "segmentBytes": 65536, "flushIntervalMs": 50, "sendConcurrency": 2, "reorderCapBytes": 4194304, "gapTimeoutMs": 5000, "idleTimeoutSecs": 60, "compression": "flate", "provision": "warn", "retentionSecs": 3600}`)
+	want := &ymq.Config{
+		Up:              "https://example.invalid/up",
+		Down:            "test-queue-down",
+		Endpoint:        "https://message-queue.api.cloud.yandex.net",
+		Region:          "ru-central1",
+		AccessKey:       "a",
+		SecretKey:       "b",
+		SegmentBytes:    65536,
+		FlushIntervalMs: 50,
+		SendConcurrency: 2,
+		ReorderCapBytes: 4194304,
+		GapTimeoutMs:    5000,
+		IdleTimeoutSecs: 60,
+		Compression:     "flate",
+		Provision:       "warn",
+		RetentionSecs:   3600,
+	}
+	if !proto.Equal(got, want) {
+		t.Errorf("built %v, want %v", got, want)
+	}
+}
+
+// zero values reach the proto Config as zero, so the defaults live only in its getters
+func TestYMQStreamConfigDefaults(t *testing.T) {
+	got := ymqBuilt(t, `{"up": "https://example.invalid/up", "down": "https://example.invalid/down", "compression": "none", "provision": "ensure"}`)
+	if want := (&ymq.Config{Up: "https://example.invalid/up", Down: "https://example.invalid/down", Compression: "none", Provision: "ensure"}); !proto.Equal(got, want) {
+		t.Errorf("built %v, want %v", got, want)
+	}
+	for _, c := range []struct {
+		name string
+		got  int64
+		want int64
+	}{
+		{"segmentBytes", int64(got.SegmentBytes), 0},
+		{"flushIntervalMs", int64(got.FlushIntervalMs), 0},
+		{"sendConcurrency", int64(got.SendConcurrency), 0},
+		{"reorderCapBytes", int64(got.ReorderCapBytes), 0},
+		{"gapTimeoutMs", int64(got.GapTimeoutMs), 0},
+		{"idleTimeoutSecs", int64(got.IdleTimeoutSecs), 0},
+		{"retentionSecs", got.RetentionSecs, 0},
+		{"SegmentBytesOrDefault", int64(got.GetSegmentBytesOrDefault()), int64(ymq.DefaultSegmentBytes)},
+		{"FlushIntervalMsOrDefault", int64(got.GetFlushIntervalMsOrDefault()), int64(ymq.DefaultFlushIntervalMs)},
+		{"SendConcurrencyOrDefault", int64(got.GetSendConcurrencyOrDefault()), int64(ymq.DefaultSendConcurrency)},
+		{"ReorderCapBytesOrDefault", int64(got.GetReorderCapBytesOrDefault()), int64(ymq.DefaultReorderCapBytes)},
+		{"GapTimeoutMsOrDefault", int64(got.GetGapTimeoutMsOrDefault()), int64(ymq.DefaultGapTimeoutMs)},
+		{"IdleTimeoutSecsOrDefault", int64(got.GetIdleTimeoutSecsOrDefault()), int64(ymq.DefaultIdleTimeoutSecs)},
+		{"RetentionSecsOrDefault", got.GetRetentionSecsOrDefault(), ymq.DefaultRetentionSecs},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s is %d, want %d", c.name, c.got, c.want)
+		}
+	}
+	if got.GetCompressionOrDefault() != ymq.CompressionNone || got.GetProvisionOrDefault() != ymq.ProvisionEnsure {
+		t.Errorf("compression/provision default is %q/%q, want %q/%q", got.GetCompressionOrDefault(), got.GetProvisionOrDefault(), ymq.CompressionNone, ymq.ProvisionEnsure)
+	}
+
+	// "compression" and "provision" may be omitted altogether, the result is the same
+	bare := ymqBuilt(t, `{"up": "https://example.invalid/up", "down": "https://example.invalid/down"}`)
+	if want := (&ymq.Config{Up: "https://example.invalid/up", Down: "https://example.invalid/down"}); !proto.Equal(bare, want) {
+		t.Errorf("built %v, want %v", bare, want)
+	}
+	if bare.GetCompressionOrDefault() != ymq.CompressionNone || bare.GetProvisionOrDefault() != ymq.ProvisionEnsure {
+		t.Errorf("omitted compression/provision default is %q/%q, want %q/%q", bare.GetCompressionOrDefault(), bare.GetProvisionOrDefault(), ymq.CompressionNone, ymq.ProvisionEnsure)
+	}
+}
+
+func TestYMQOutboundConfig(t *testing.T) {
+	build := func(s string) (proto.Message, error) {
+		c := new(OutboundDetourConfig)
+		if err := json.Unmarshal([]byte(s), c); err != nil {
+			return nil, err
+		}
+		built, err := c.Build()
+		if err != nil {
+			return nil, err
+		}
+		return built.ProxySettings.GetInstance()
+	}
+	for _, input := range []string{
+		`{` + ymqVless + `}, ` + ymqStream + `}`,
+		`{` + ymqVless + `, "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`,
+		`{` + ymqVless + `, "multiplex": {"concurrency": 8, "xudpConcurrency": 8, "xudpProxyUDP443": "allow"}}, ` + ymqStream + `}`,
+		`{` + ymqVless + `, "reverse": {"tag": "r"}}, ` + ymqStream + `}`,
+		`{"protocol": "vless", "settings": {"address": "127.0.0.1", "port": 443, ` + xdriveID + `, ` + xdriveEnc + `, "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`,
+	} {
+		if _, err := build(input); err != nil {
+			t.Errorf("%s: %v", input, err)
+		}
+	}
+	// without "multiplex" every connection gets native multiplex, like on xdrive
+	for _, c := range []struct {
+		input string
+		want  *vless.Multiplex
+	}{
+		{`{` + ymqVless + `}, ` + ymqStream + `}`, &vless.Multiplex{Concurrency: 128}},
+		{`{` + ymqVless + `, "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`, &vless.Multiplex{Concurrency: 8, XudpProxyUDP443: "reject"}},
+	} {
+		ts, err := build(c.input)
+		if err != nil {
+			t.Errorf("%s: %v", c.input, err)
+			continue
+		}
+		if got := ts.(*outbound.Config).Multiplex; !proto.Equal(got, c.want) {
+			t.Errorf("%s: multiplex is %v, want %v", c.input, got, c.want)
+		}
+	}
+	for _, c := range []struct{ input, err string }{
+		{`{"protocol": "vless", "settings": {"address": "127.0.0.1", "port": 443, ` + xdriveID + `, "encryption": "none", "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`, `"encryption"`},
+		{`{` + ymqVless + `, "multiplex": {"concurrency": 8, "xudpProxyUDP443": "skip"}}, ` + ymqStream + `}`, `"xudpProxyUDP443":"skip"`},
+		{`{` + ymqVless + `, "testpre": 1, "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`, `"testpre"`},
+		{`{"protocol": "vmess", "settings": {` + xdriveServer + `}, ` + ymqStream + `, "mux": {"enabled": true}}`, "VLESS"},
+		{`{"protocol": "trojan", "settings": {"address": "example.com", "port": 443, "password": "p"}, ` + ymqStream + `, "mux": {"enabled": true}}`, "VLESS"},
+		{`{"protocol": "freedom", ` + ymqStream + `}`, "VLESS"},
+	} {
+		if _, err := build(c.input); err == nil || !strings.Contains(err.Error(), "ymq transport") || !strings.Contains(err.Error(), c.err) {
+			t.Errorf("expected a ymq error about %s for %s, got %v", c.err, c.input, err)
+		}
+	}
+}
+
+func TestYMQInboundConfig(t *testing.T) {
+	build := func(s string) error {
+		c := new(InboundDetourConfig)
+		if err := json.Unmarshal([]byte(s), c); err != nil {
+			return err
+		}
+		_, err := c.Build()
+		return err
+	}
+	for _, input := range []string{
+		`{"protocol": "vless", "listen": "127.0.0.1", "port": 443, "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `}, ` + ymqStream + `}`,
+	} {
+		if err := build(input); err != nil {
+			t.Errorf("%s: %v", input, err)
+		}
+	}
+	for _, c := range []struct{ input, err string }{
+		{`{"protocol": "vless", "listen": "127.0.0.1", "port": 443, "settings": {"clients": [{` + xdriveID + `}], "decryption": "none"}, ` + ymqStream + `}`, `"decryption"`},
+		{`{"protocol": "vless", "listen": "127.0.0.1", "port": 443, "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `, "flow": "xtls-rprx-vision"}, ` + ymqStream + `}`, `"flow"`},
+		{`{"protocol": "vless", "listen": "127.0.0.1", "port": 443, "settings": {"clients": [{` + xdriveID + `, "flow": "xtls-rprx-vision"}], ` + xdriveDec + `}, ` + ymqStream + `}`, `"flow"`},
+		{`{"protocol": "vmess", "listen": "127.0.0.1", "port": 443, "settings": {"clients": [{` + xdriveID + `}]}, ` + ymqStream + `}`, "VLESS"},
+		{`{"protocol": "vless", "listen": "127.0.0.1", "port": "10800-10803", "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `}, ` + ymqStream + `}`, "one port"},
+	} {
+		if err := build(c.input); err == nil || !strings.Contains(err.Error(), "ymq transport") || !strings.Contains(err.Error(), c.err) {
+			t.Errorf("expected a ymq error about %s for %s, got %v", c.err, c.input, err)
+		}
+	}
+}
+
+func TestYMQValidationErrors(t *testing.T) {
+	outboundConfig := func(s string) error {
+		c := new(OutboundDetourConfig)
+		if err := json.Unmarshal([]byte(s), c); err != nil {
+			return err
+		}
+		_, err := c.Build()
+		return err
+	}
+	for _, c := range []struct{ input, err string }{
+		{`{"protocol": "vless", "settings": {` + xdriveServer + `, ` + xdriveEnc + `, "flow": "xtls-rprx-vision", "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`, `"flow"`},
+		{`{"protocol": "vless", "settings": {` + xdriveServer + `, "encryption": "none", "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`, `"encryption"`},
+	} {
+		if err := outboundConfig(c.input); err == nil || !strings.Contains(err.Error(), "ymq transport") || !strings.Contains(err.Error(), c.err) {
+			t.Errorf("expected a ymq error about %s for %s, got %v", c.err, c.input, err)
+		}
+	}
+	for _, c := range []struct{ settings, err string }{
+		{`{"up": "u", "down": "d", "compression": "zstd"}`, `unknown "compression": "zstd"`},
+		{`{"up": "u", "down": "d", "provision": "yolo"}`, `unknown "provision": "yolo"`},
+		{`{"up": "u", "down": "d", "segmentBytes": 300000}`, `"segmentBytes"`},
+		{`{"up": "u", "down": "d", "segmentBytes": -1}`, `"segmentBytes"`},
+		{`{"up": "u"}`, `"down"`},
+		{`{"down": "d"}`, `"up"`},
+		{`{"up": "u", "down": "d", "endpoint": "http://message-queue.api.cloud.yandex.net"}`, `"endpoint"`},
+		{`{"up": "u", "down": "d", "endpoint": "message-queue.api.cloud.yandex.net"}`, `"endpoint"`},
+		{`{"up": "u", "down": "d", "region": "  "}`, `"region"`},
+		{`{"up": "u", "down": "d", "flushIntervalMs": -1}`, `"flushIntervalMs"`},
+		{`{"up": "u", "down": "d", "sendConcurrency": -1}`, `"sendConcurrency"`},
+		{`{"up": "u", "down": "d", "reorderCapBytes": 1000}`, `"reorderCapBytes"`},
+		{`{"up": "u", "down": "d", "gapTimeoutMs": -1}`, `"gapTimeoutMs"`},
+		{`{"up": "u", "down": "d", "idleTimeoutSecs": -1}`, `"idleTimeoutSecs"`},
+		{`{"up": "u", "down": "d", "retentionSecs": 30}`, `"retentionSecs"`},
+		{`{"up": "u", "down": "d", "retentionSecs": 1209601}`, `"retentionSecs"`},
+	} {
+		config := new(StreamConfig)
+		if err := json.Unmarshal([]byte(`{"method": "ymq", "ymqSettings": `+c.settings+`}`), config); err != nil {
+			t.Errorf("%s: Unmarshal: %v", c.settings, err)
+			continue
+		}
+		_, err := config.Build()
+		if err == nil || !strings.Contains(err.Error(), "Failed to build YMQ config.") || !strings.Contains(err.Error(), c.err) {
+			t.Errorf("expected a YMQ config error about %s for %s, got %v", c.err, c.settings, err)
+		}
+	}
+	// the lower bounds are exclusive only for zero, the values around them are accepted
+	for _, settings := range []string{
+		`{"up": "u", "down": "d", "segmentBytes": 1}`,
+		`{"up": "u", "down": "d", "segmentBytes": 196576}`,
+		`{"up": "u", "down": "d", "reorderCapBytes": 196576}`,
+		`{"up": "u", "down": "d", "sendConcurrency": 1, "gapTimeoutMs": 1, "idleTimeoutSecs": 1, "flushIntervalMs": 0}`,
+		`{"up": "u", "down": "d", "retentionSecs": 60}`,
+		`{"up": "u", "down": "d", "retentionSecs": 1209600}`,
+		`{"up": "u", "down": "d", "compression": "none", "provision": "off"}`,
+	} {
+		ymqBuilt(t, settings)
 	}
 }
