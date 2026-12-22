@@ -842,6 +842,7 @@ func TestYMQValidationErrors(t *testing.T) {
 		{`{"up": "u"}`, `"down"`},
 		{`{"down": "d"}`, `"up"`},
 		{`{"up": "u", "down": "d", "endpoint": "http://message-queue.api.cloud.yandex.net"}`, `"endpoint"`},
+		{`{"up": "u", "down": "d", "endpoint": "http://example.com"}`, `"endpoint"`},
 		{`{"up": "u", "down": "d", "endpoint": "message-queue.api.cloud.yandex.net"}`, `"endpoint"`},
 		{`{"up": "u", "down": "d", "region": "  "}`, `"region"`},
 		{`{"up": "u", "down": "d", "flushIntervalMs": -1}`, `"flushIntervalMs"`},
@@ -871,6 +872,7 @@ func TestYMQValidationErrors(t *testing.T) {
 		`{"up": "u", "down": "d", "retentionSecs": 60}`,
 		`{"up": "u", "down": "d", "retentionSecs": 1209600}`,
 		`{"up": "u", "down": "d", "compression": "none", "provision": "off"}`,
+		`{"up": "u", "down": "d", "endpoint": "http://127.0.0.1:4566"}`,
 	} {
 		ymqBuilt(t, settings)
 	}

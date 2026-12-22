@@ -1109,6 +1109,17 @@ type YMQConfig struct {
 	RetentionSecs   int64  `json:"retentionSecs"`
 }
 
+// isLoopbackHost tells the one kind of host a plain http:// endpoint may
+// name: a queue emulator on this machine (LocalStack, ElasticMQ), which
+// serves no TLS; everything else is reached over https://.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
 // Build implements Buildable. Empty strings and zero numbers are passed through as
 // they are: the getters of the ymq Config own the defaults.
 func (c *YMQConfig) Build() (proto.Message, error) {
@@ -1127,8 +1138,8 @@ func (c *YMQConfig) Build() (proto.Message, error) {
 	}
 	if c.Endpoint != "" {
 		u, err := url.Parse(c.Endpoint)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" {
-			return nil, errors.New(`"endpoint" must be an https:// URL`)
+		if err != nil || u.Hostname() == "" || !(u.Scheme == "https" || u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
+			return nil, errors.New(`"endpoint" must be an https:// URL, or http:// to a loopback address`)
 		}
 	}
 	if c.Region != "" && strings.TrimSpace(c.Region) == "" {
