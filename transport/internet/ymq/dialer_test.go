@@ -728,6 +728,99 @@ func TestListenerImmediateSYN(t *testing.T) {
 	}
 }
 
+// barrierClient parks every receive until the poller context is
+// cancelled, standing in for the service holding a long poll, and counts
+// concurrent receives: the design launches exactly pollerLoops loops, so
+// an entry beyond pollerLoops proves an over-launch.
+type barrierClient struct {
+	QueueClient
+	mu      sync.Mutex
+	inPoll  int
+	seen    int
+	over    chan struct{}
+	overAll int
+}
+
+func newBarrierClient() *barrierClient {
+	return &barrierClient{over: make(chan struct{})}
+}
+
+func (b *barrierClient) ReceiveMessage(ctx context.Context, queueURL string, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout int32) ([]Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	b.inPoll++
+	b.seen++
+	if b.inPoll > pollerLoops && b.overAll < b.inPoll {
+		b.overAll = b.inPoll
+		select {
+		case <-b.over:
+		default:
+			close(b.over)
+		}
+	}
+	b.mu.Unlock()
+	<-ctx.Done()
+	b.mu.Lock()
+	b.inPoll--
+	b.mu.Unlock()
+	return nil, ctx.Err()
+}
+
+// TestPollerStartIdempotent drives two getPoller calls onto the same
+// fresh poller key — two dials sharing a queue, the second landing in the
+// insert-to-start window — and starts the poller from both. Only the
+// first start may launch the loops: exactly pollerLoops receive loops may
+// ever run, or the queue gets double long polls for the poller's
+// lifetime. The barrier client holds every loop inside its long poll, so
+// each running loop sits in a concurrent receive; a third concurrent
+// receive means a loop was launched twice.
+func TestPollerStartIdempotent(t *testing.T) {
+	bc := newBarrierClient()
+	cfg := transportConfig()
+	key := pollerKey{queueURL: "fake://idem"}
+	p1 := getPoller(key, bc, "fake://idem", cfg, DirServerToClient, nil, context.Background())
+	p2 := getPoller(key, bc, "fake://idem", cfg, DirServerToClient, nil, context.Background())
+	if p1 != p2 {
+		t.Fatal("two getPoller calls on one key returned different pollers")
+	}
+	// Every loop must reach its long poll at once, so an over-launch shows
+	// up as a third concurrent receive instead of hiding behind the
+	// production stagger.
+	p1.staggerStep = 0
+	defer p1.release()
+	defer p2.release()
+
+	var wg sync.WaitGroup
+	for _, p := range []*poller{p1, p2} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.start()
+		}()
+	}
+	wg.Wait()
+
+	// Both design loops are now parked inside their long poll.
+	waitUntil(t, "pollerLoops receives to be in flight", func() bool {
+		bc.mu.Lock()
+		defer bc.mu.Unlock()
+		return bc.inPoll >= pollerLoops
+	})
+
+	// A third loop from the second start would enter its long poll right
+	// behind them; bound the wait for it and fail if it shows up.
+	select {
+	case <-bc.over:
+		bc.mu.Lock()
+		over := bc.overAll
+		bc.mu.Unlock()
+		t.Fatalf("over-launch: %d concurrent receives from two start() calls, want pollerLoops=%d", over, pollerLoops)
+	case <-time.After(500 * time.Millisecond):
+	}
+}
+
 // TestClosePropagation walks the close matrix over live pairs: a client
 // close ends the server reader, a server close ends the client reader, and
 // the listener's shutdown RST errors the client.

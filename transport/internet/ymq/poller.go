@@ -215,14 +215,20 @@ func getPoller(key pollerKey, client QueueClient, queueURL string, cfg *Config, 
 	return p
 }
 
-// start launches the receive loops. The caller must call it exactly once,
-// after it has wired itself to the poller: a loop must never route a
-// frame through a hook or sink that is not installed yet. A poller
-// released before start is closed down by release, and loops started
-// after such a release still leave through loopDone without touching the
-// closed done again.
+// start launches the receive loops. It is idempotent: only the first
+// call launches, so two callers that shared the fresh poller through the
+// registry (two dials whose getPoller calls straddled the insert) do not
+// double the long polls. The caller calls it after it has wired itself to
+// the poller: a loop must never route a frame through a hook or sink that
+// is not installed yet. A poller released before start is closed down by
+// release, and loops started after such a release still leave through
+// loopDone without touching the closed done again.
 func (p *poller) start() {
 	p.mu.Lock()
+	if p.started {
+		p.mu.Unlock()
+		return
+	}
 	p.started = true
 	p.mu.Unlock()
 	for i := range pollerLoops {
