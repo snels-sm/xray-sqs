@@ -133,6 +133,13 @@ type poller struct {
 	// to leave closes done, so release waits for every loop. It is set
 	// before the loops start and never changes after.
 	loopsAlive int
+	// started records whether start launched the loops. release reads it
+	// under mu: a poller released before start has no loops to wait for.
+	started bool
+	// doneClosed guards the single close of done: release closes it
+	// directly for a poller never started, and the loops a later start
+	// launched still arrive at loopDone.
+	doneClosed bool
 
 	// Test tunables: the long poll, the visibility, the empty-batch pace,
 	// the backoff curve and the stagger between the loops. Set right after
@@ -153,13 +160,21 @@ type poller struct {
 	backoffN     int
 }
 
-// getPoller returns the poller of the key, starting it on first use: the
+// testAfterLoopsStart, set by tests only, runs synchronously inside
+// getPoller's new-poller path right before the poller is returned: a test
+// parks the caller there to hold the poller back from its start, which is
+// where the receive loops are launched. Nil in production.
+var testAfterLoopsStart func(*poller)
+
+// getPoller returns the poller of the key, creating it on first use: the
 // existing poller's refcount is incremented, a new one gets a context of
 // its own derived from context.Background(), so it outlives any conn or
-// dial context, and its loop goroutine starts before the call returns.
-// cfg is the transport config the caller came from; the poller's own
-// timings are fixed, it is carried for the seam's completeness.
-// Every caller must eventually release.
+// dial context. No receive loop runs yet: the caller wires itself first
+// (the listener's unrouted hook and poller field, the dialer's sinks) and
+// then calls start; starting earlier let a loop route a SYN into a half
+// built listener. cfg is the transport config the caller came from; the
+// poller's own timings are fixed, it is carried for the seam's
+// completeness. Every caller must eventually release.
 func getPoller(key pollerKey, client QueueClient, queueURL string, cfg *Config, inDir byte, unrouted func(f *Frame, body string) bool, logCtx context.Context) *poller {
 	pollerRegistry.mu.Lock()
 	defer pollerRegistry.mu.Unlock()
@@ -194,22 +209,44 @@ func getPoller(key pollerKey, client QueueClient, queueURL string, cfg *Config, 
 		loopsAlive:     pollerLoops,
 	}
 	pollerRegistry.m[key] = p
-	for i := range pollerLoops {
-		go p.loop(i)
+	if testAfterLoopsStart != nil {
+		testAfterLoopsStart(p)
 	}
 	return p
 }
 
+// start launches the receive loops. The caller must call it exactly once,
+// after it has wired itself to the poller: a loop must never route a
+// frame through a hook or sink that is not installed yet. A poller
+// released before start is closed down by release, and loops started
+// after such a release still leave through loopDone without touching the
+// closed done again.
+func (p *poller) start() {
+	p.mu.Lock()
+	p.started = true
+	p.mu.Unlock()
+	for i := range pollerLoops {
+		go p.loop(i)
+	}
+}
+
 // release drops one reference. At zero the poller is removed from the
-// registry, its context is cancelled and the loop goroutine is waited for,
-// so after release returns the queue receives no more.
+// registry, its context is cancelled and the loop goroutine is waited
+// for, so after release returns the queue receives no more. A poller
+// never started has no loops to wait for; release closes done itself,
+// and a start racing in afterwards still leaves through loopDone, which
+// sees doneClosed and does not close it a second time.
 func (p *poller) release() {
 	pollerRegistry.mu.Lock()
 	p.mu.Lock()
 	p.refs--
 	last := p.refs <= 0
+	started := p.started
 	if last {
 		delete(pollerRegistry.m, p.key)
+		if !started {
+			p.doneClosed = true
+		}
 	}
 	p.mu.Unlock()
 	pollerRegistry.mu.Unlock()
@@ -217,6 +254,10 @@ func (p *poller) release() {
 		return
 	}
 	p.cancel()
+	if !started {
+		close(p.done)
+		return
+	}
 	<-p.done
 }
 
@@ -263,7 +304,10 @@ func connIDTag(id [16]byte) string {
 func (p *poller) loopDone() {
 	p.mu.Lock()
 	p.loopsAlive--
-	last := p.loopsAlive <= 0
+	last := p.loopsAlive <= 0 && !p.doneClosed
+	if p.loopsAlive <= 0 {
+		p.doneClosed = true
+	}
 	p.mu.Unlock()
 	if last {
 		close(p.done)

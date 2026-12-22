@@ -89,7 +89,8 @@ func registeredPoller(queueURL string) *poller {
 
 // newTestPoller builds a poller outside the registry with fast tunables.
 // The caller configures sinks and hooks first and then starts the loop
-// with `go p.loop(0)`.
+// with `go p.loop(0)`. started is set up front: the test owns the loop
+// launches, so release must wait for them like on a production poller.
 func newTestPoller(client QueueClient, queueURL string, inDir byte) *poller {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &poller{
@@ -108,6 +109,7 @@ func newTestPoller(client QueueClient, queueURL string, inDir byte) *poller {
 		backoffMax:     20 * time.Millisecond,
 		staggerStep:    0,
 		loopsAlive:     1,
+		started:        true,
 	}
 }
 
@@ -664,6 +666,65 @@ func TestListenerClose(t *testing.T) {
 	case <-l.poller.done:
 	default:
 		t.Fatal("the released poller's loop is still running")
+	}
+}
+
+// TestListenerImmediateSYN serves a listener whose UP queue already holds
+// a SYN: the frame is in the queue before Serve even resolves the poller,
+// so the first receive loop to run hands it straight to the listener's
+// unrouted hook. On the unfixed code the loops ran inside getPoller and
+// the hook fired while the listener's poller field was still nil (the
+// recorded RED: a nil poller.register panic in openSyn, forced
+// deterministically by parking getPoller after the loop launch);
+// testAfterLoopsStart asserts the hook still runs on the new-poller path.
+// On the fixed code the loops start only after Serve wired the listener,
+// the conn must be established, and Close must return the goroutine count
+// to the baseline.
+func TestListenerImmediateSYN(t *testing.T) {
+	fake := NewFakeQueue()
+	swapSeams(t, fake)
+	cfg := transportConfig()
+	id := testID(9)
+	syn, err := Encode(&Frame{SYN: true, Dir: DirClientToServer, ConnID: id, Off: 0})
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+	if err := fake.SendMessage(context.Background(), cfg.Up, syn); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	baseline := runtime.NumGoroutine()
+	serverConns := make(chan stat.Connection, 1)
+	entered := make(chan struct{})
+	testAfterLoopsStart = func(*poller) {
+		close(entered)
+	}
+	t.Cleanup(func() { testAfterLoopsStart = nil })
+
+	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+	if err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	select {
+	case <-entered:
+	default:
+		t.Fatal("getPoller never took the new-poller path the test covers")
+	}
+	_ = waitConn(t, serverConns).(*Conn)
+
+	if err := listener.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	// The watcher openSyn leaves behind lives until the torn conn's grace
+	// (connGrace) ends; once it has exited, no goroutine of the listener or
+	// its conns remains.
+	deadline := time.After(connGrace + 2*time.Second)
+	for runtime.NumGoroutine() > baseline {
+		select {
+		case <-deadline:
+			t.Fatalf("the goroutine count never returned to the baseline: %d > %d", runtime.NumGoroutine(), baseline)
+		case <-time.After(100 * time.Microsecond):
+		}
 	}
 }
 

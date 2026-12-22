@@ -110,6 +110,10 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 	}
 	key := pollerKey{endpoint: clientCfg.Endpoint, region: clientCfg.Region, accessKey: clientCfg.AccessKey, queueURL: queues.Down}
 	poller := getPoller(key, client, queues.Down, cfg, DirServerToClient, nil, ctx)
+	// The loops run only now that the poller is back on this stack; the
+	// sink of the conn is registered before the SYN goes out below, so a
+	// loop can never see the SYN before its sink.
+	poller.start()
 
 	// The conn owns ctx: Xray cancels it when the stream ends. The poller
 	// outlives it on its own context.

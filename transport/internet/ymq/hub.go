@@ -112,6 +112,9 @@ func Serve(ctx context.Context, address xnet.Address, port xnet.Port, streamSett
 		pending: make(map[[16]byte]*preSynBuffer),
 	}
 	l.poller = getPoller(key, client, queues.Up, cfg, DirClientToServer, l.open, ctx)
+	// The loops run only now that the listener is wired: earlier, a loop
+	// could route a SYN into openSyn while l.poller was still nil.
+	l.poller.start()
 	return l, nil
 }
 
