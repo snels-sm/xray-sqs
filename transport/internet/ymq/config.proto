@@ -1,0 +1,55 @@
+syntax = "proto3";
+
+package xray.transport.internet.ymq;
+option go_package = "github.com/xtls/xray-core/transport/internet/ymq;ymq";
+
+message Config {
+  // Queue reference used by the client side to send and the server side to
+  // poll; a full queue URL (used as is) or a queue name (resolved to a URL by
+  // provisioning). No default; required.
+  string up = 1;
+
+  // The opposite queue of the pair, same rules as up. No default; required.
+  string down = 2;
+
+  // SQS-compatible API endpoint. Empty means the client falls back to the
+  // Yandex Message Queue endpoint (https://message-queue.api.cloud.yandex.net).
+  string endpoint = 3;
+
+  // SigV4 signing region, e.g. "ru-central1". No default; required.
+  string region = 4;
+
+  // Static access key ID of the service account. No default; required.
+  string access_key = 5;
+
+  // Static secret access key of the service account. No default; required.
+  string secret_key = 6;
+
+  // Maximum payload bytes carried by one frame; default 196576.
+  int32 segment_bytes = 7;
+
+  // Write flush interval in milliseconds; default 20.
+  int32 flush_interval_ms = 8;
+
+  // Concurrent queue-send goroutines per connection; default 4.
+  int32 send_concurrency = 9;
+
+  // Reorder buffer cap in bytes before the poller pauses; default 2097152.
+  int32 reorder_cap_bytes = 10;
+
+  // Gap timer in milliseconds before an unrecovered hole tears the stream
+  // down; default 10000.
+  int32 gap_timeout_ms = 11;
+
+  // Idle timeout in seconds without traffic before teardown; default 300.
+  int32 idle_timeout_secs = 12;
+
+  // Payload codec for the stream: "none" (default) or "flate".
+  string compression = 13;
+
+  // Queue provisioning mode: "ensure" (default), "warn" or "off".
+  string provision = 14;
+
+  // Requested queue message retention in seconds; default 86400.
+  int64 retention_secs = 15;
+}
