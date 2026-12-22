@@ -92,6 +92,24 @@ func (s *sentLog) sentFrames(t *testing.T) []*Frame {
 	return frames
 }
 
+// coveredBytes returns the total OrigLen of every recorded frame, without
+// failing on a decode error: tests wait on the coverage reaching the
+// written total instead of proxy signals like a drained send semaphore,
+// which can be empty before dispatch has even begun.
+func (s *sentLog) coveredBytes() (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var total uint64
+	for _, body := range s.bodies {
+		f, err := Decode(body)
+		if err != nil {
+			return total, err
+		}
+		total += uint64(f.OrigLen)
+	}
+	return total, nil
+}
+
 // waitForSends waits until at least total bodies have been recorded,
 // bounded. Bodies are counted, not calls: a batch call records several.
 func (s *sentLog) waitForSends(t *testing.T, total int, what string) {
@@ -668,15 +686,15 @@ func TestConnWriteConcurrentOffsets(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Every byte staged and dispatched, bounded by send notifications.
 	const total = writers * perWriter * chunk
-	// Every dispatched byte is counted before its send call is spawned, and
-	// a send call records its bodies before releasing the semaphore, so a
-	// fully-drained semaphore means every body is recorded.
-	// A send call records its bodies before releasing the semaphore, so a
-	// fully-drained semaphore (len 0) means every body is recorded.
-	waitUntil(t, "the dispatch of all staged bytes",
-		func() bool { return len(c.sendSem) == 0 && c.Stats().BytesOut == total })
+	// Wait on the recorded coverage itself: the semaphore can drain before
+	// any dispatch, and BytesOut counts staged bytes, so neither proves the
+	// send func has recorded every body.
+	waitUntil(t, "the send func to record every staged byte",
+		func() bool {
+			covered, err := sent.coveredBytes()
+			return err == nil && covered == total
+		})
 
 	frames := sent.sentFrames(t)
 	// Concurrent send calls may reach the queue in any order; the offsets

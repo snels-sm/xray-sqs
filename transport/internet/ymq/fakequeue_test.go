@@ -63,11 +63,22 @@ type FakeQueue struct {
 	maxBatchSizeSeen int
 
 	// FailNextReceive is consumed by the next ReceiveMessage call, whether
-	// or not the queue had messages.
+	// or not the queue had messages. Tests arm and clear it through
+	// SetFailNextReceive: a poller goroutine reads the field from another
+	// goroutine, so a direct test write is a data race.
 	FailNextReceive error
 
 	// receiveCalls counts every ReceiveMessage call, empty ones included.
 	receiveCalls int
+}
+
+// SetFailNextReceive arms or clears the FailNextReceive hook under the
+// fake's mutex, so the write cannot race with a poller goroutine consuming
+// it inside ReceiveMessage.
+func (f *FakeQueue) SetFailNextReceive(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.FailNextReceive = err
 }
 
 // ReceiveCalls returns the number of ReceiveMessage calls the fake has

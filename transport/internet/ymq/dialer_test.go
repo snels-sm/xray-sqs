@@ -117,32 +117,115 @@ type countingClient struct {
 	QueueClient
 	receives atomic.Int64
 	deletes  atomic.Int64
+
+	// order, when non-nil, records the accept and delete sequence numbers
+	// of every body seen through this client, so a test can prove each
+	// handed-off frame is deleted only after its own handoff, whatever
+	// the goroutine interleaving.
+	order *deleteOrder
+}
+
+// deleteOrder is a sequence log shared by the receive, handoff and delete
+// paths. Each accept and each delete batch takes the next sequence number
+// under one mutex; violations reports bodies that were handed off and
+// later deleted by a call whose sequence number predates their accept.
+type deleteOrder struct {
+	mu      sync.Mutex
+	seq     int
+	handles map[string]string
+	accept  map[string]int
+	deletes []deleteRecord
+}
+
+type deleteRecord struct {
+	body string
+	seq  int
+}
+
+func newDeleteOrder() *deleteOrder {
+	return &deleteOrder{
+		handles: make(map[string]string),
+		accept:  make(map[string]int),
+	}
+}
+
+// sawHandle maps a receipt handle to its body at receive time, so a later
+// delete batch can be attributed to bodies.
+func (o *deleteOrder) sawHandle(handle, body string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.handles[handle] = body
+}
+
+// accepted records that body was handed off to a sink.
+func (o *deleteOrder) accepted(body string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.seq++
+	o.accept[body] = o.seq
+}
+
+// deleting records one delete batch call and the bodies it targets.
+func (o *deleteOrder) deleting(receiptHandles []string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.seq++
+	for _, h := range receiptHandles {
+		if body, ok := o.handles[h]; ok {
+			o.deletes = append(o.deletes, deleteRecord{body: body, seq: o.seq})
+		}
+	}
+}
+
+// violations returns the bodies deleted by a call that ran before their
+// own accept. Bodies never handed off (undecodable, wrong direction) are
+// legal to delete at any time and never appear.
+func (o *deleteOrder) violations() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	var bad []string
+	for _, d := range o.deletes {
+		if at, ok := o.accept[d.body]; ok && d.seq < at {
+			bad = append(bad, d.body)
+		}
+	}
+	return bad
 }
 
 func (c *countingClient) ReceiveMessage(ctx context.Context, queueURL string, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout int32) ([]Message, error) {
 	c.receives.Add(1)
-	return c.QueueClient.ReceiveMessage(ctx, queueURL, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout)
+	msgs, err := c.QueueClient.ReceiveMessage(ctx, queueURL, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout)
+	if c.order != nil {
+		for _, m := range msgs {
+			c.order.sawHandle(m.ReceiptHandle, m.Body)
+		}
+	}
+	return msgs, err
 }
 
 func (c *countingClient) DeleteMessageBatch(ctx context.Context, queueURL string, receiptHandles []string) error {
+	if c.order != nil {
+		c.order.deleting(receiptHandles)
+	}
 	c.deletes.Add(1)
 	return c.QueueClient.DeleteMessageBatch(ctx, queueURL, receiptHandles)
 }
 
-// recordingSink consumes every body and remembers the poller's delete
-// count at each accept, proving deletion happens after handoff.
+// recordingSink consumes every body and reports how many frames the
+// poller handed off to it.
 type recordingSink struct {
 	mu       sync.Mutex
 	client   *countingClient
 	accepted int
-	atAccept []int64
 }
 
 func (s *recordingSink) accept(body string) bool {
 	s.mu.Lock()
 	s.accepted++
-	s.atAccept = append(s.atAccept, s.client.deletes.Load())
 	s.mu.Unlock()
+	if s.client.order != nil {
+		s.client.order.accepted(body)
+	}
 	return true
 }
 
@@ -150,17 +233,6 @@ func (s *recordingSink) count() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.accepted
-}
-
-func (s *recordingSink) allDeletesAfterHandoff() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, n := range s.atAccept {
-		if n != 0 {
-			return false
-		}
-	}
-	return true
 }
 
 func captureConns(ch chan stat.Connection) internet.ConnHandler {
@@ -524,11 +596,11 @@ func TestPollerBackoff(t *testing.T) {
 	p := newTestPoller(cc, "fake://up", DirClientToServer)
 	defer p.release()
 
-	fake.FailNextReceive = xerrors.New("receive broken")
+	fake.SetFailNextReceive(xerrors.New("receive broken"))
 	go p.loop(0)
 	waitUntil(t, "backoff count to grow", func() bool { return p.backoffCount() == 1 })
 
-	fake.FailNextReceive = nil
+	fake.SetFailNextReceive(nil)
 	waitUntil(t, "backoff to reset after a success", func() bool {
 		return p.backoffCount() == 0 && p.receiveCalls.Load() >= 2
 	})
@@ -773,6 +845,10 @@ func TestDeleteAfterHandoff(t *testing.T) {
 	defer p.release()
 
 	sink := &recordingSink{client: cc}
+	// The sequence log proves the poller's own guarantee per frame: a
+	// handed-off body is only ever deleted by a call that ran after its
+	// accept, whatever the interleaving.
+	cc.order = newDeleteOrder()
 	id := testID(5)
 	if !p.register(id, sink) {
 		t.Fatal("register of a fresh id failed")
@@ -803,8 +879,8 @@ func TestDeleteAfterHandoff(t *testing.T) {
 	waitUntil(t, "the deletes to happen", func() bool {
 		return cc.deletes.Load() >= 1
 	})
-	if !sink.allDeletesAfterHandoff() {
-		t.Fatal("a message was deleted before its sink accepted it")
+	if bad := cc.order.violations(); len(bad) > 0 {
+		t.Fatalf("a delete call started before its sink accepted the frame(s): %v", bad)
 	}
 	waitUntil(t, "all four messages to be deleted", func() bool {
 		return len(fake.Bodies("fake://up")) == 0
