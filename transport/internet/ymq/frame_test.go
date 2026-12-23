@@ -63,7 +63,8 @@ func TestFrameRoundTrip(t *testing.T) {
 	}{
 		{"raw 1 byte", &Frame{Dir: DirClientToServer, Payload: []byte{0x7f}}, CodecRaw, nil, nil},
 		{"raw max payload", &Frame{Dir: DirServerToClient, Codec: CodecFlate, Payload: randomPayload(t, MaxPayload)}, CodecRaw, nil, nil},
-		{"flate 8192 zeros", &Frame{Dir: DirClientToServer, Codec: CodecFlate, Payload: make([]byte, 8192)}, CodecFlate,
+		{
+			"flate 8192 zeros", &Frame{Dir: DirClientToServer, Codec: CodecFlate, Payload: make([]byte, 8192)}, CodecFlate,
 			func(t *testing.T, got *Frame) {
 				if got.OrigLen != 8192 {
 					t.Errorf("origLen = %d, want 8192", got.OrigLen)
@@ -77,7 +78,8 @@ func TestFrameRoundTrip(t *testing.T) {
 				if len(msg) >= 8192 {
 					t.Errorf("encoded flate message of %d bytes is not smaller than 8192", len(msg))
 				}
-			}},
+			},
+		},
 		{"8192 random stays raw", &Frame{Dir: DirClientToServer, Codec: CodecFlate, Payload: randomPayload(t, 8192)}, CodecRaw, nil, nil},
 		{"syn with payload", &Frame{SYN: true, Dir: DirClientToServer, ConnID: connID, Payload: []byte("hello")}, CodecRaw, nil, nil},
 		{"fin at stream length", &Frame{FIN: true, Dir: DirServerToClient, Off: 3 * 8192}, CodecRaw, nil, nil},
