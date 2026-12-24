@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xtls/xray-core/common/errors"
@@ -42,6 +43,9 @@ var (
 	ErrHoldOverflow = goerrors.New("ymq: the download stream's pre-bind hold is full")
 	// ErrAlreadyBound: a second bind of a live downlink.
 	ErrAlreadyBound = goerrors.New("ymq: the download stream is already bound")
+	// ErrClientGone: the client's stream ended — its GET was cancelled — so
+	// nothing more can reach the client; the hub tears the conn down on it.
+	ErrClientGone = goerrors.New("ymq: the client's download stream ended")
 )
 
 // streamWriter is the bound end of the download stream: an HTTP response
@@ -77,7 +81,7 @@ type downlink struct {
 	mu        sync.Mutex
 	now       func() time.Time // the clock, read and replaced under mu
 	writer    streamWriter     // set at bind
-	live      bool             // bound and not dead
+	live      atomic.Bool      // bound and not dead; written under mu, read by bound() without it
 	dead      bool
 	deadErr   error
 	held      [][]byte // encoded frames in arrival order, before bind
@@ -125,7 +129,7 @@ func (d *downlink) Send(ctx context.Context, frames []*Frame) error {
 		d.mu.Unlock()
 		return err
 	}
-	if d.live {
+	if d.live.Load() {
 		err = d.writeLocked(msgs)
 	} else {
 		err = d.holdLocked(msgs)
@@ -150,13 +154,14 @@ func (d *downlink) bind(w streamWriter) error {
 		d.mu.Unlock()
 		return err
 	}
-	if d.live {
+	if d.live.Load() {
 		d.mu.Unlock()
 		return ErrAlreadyBound
 	}
 	held := d.held
 	d.held, d.heldLen, d.heldSince = nil, 0, time.Time{}
-	d.writer, d.live = w, true
+	d.writer = w
+	d.live.Store(true)
 	d.lastWrite = d.now()
 	err := d.writeLocked(held)
 	d.mu.Unlock()
@@ -178,17 +183,35 @@ func (d *downlink) close() {
 	d.dieLocked(ErrClosed)
 }
 
+// die ends the downlink with cause the way a write error does — dead, its
+// held frames dropped, closedCh closed — and runs onDead, so the conn tears
+// down at once. The stream's handler calls it when the client went away,
+// for whom the conn can deliver nothing more: without it the conn would
+// live on until its next failed send or its idle timeout. Idempotent; a
+// dead downlink keeps its cause.
+func (d *downlink) die(cause error) {
+	d.mu.Lock()
+	if d.dead {
+		d.mu.Unlock()
+		return
+	}
+	d.dieLocked(cause)
+	d.mu.Unlock()
+	d.onDead(cause)
+}
+
 // closed reports that the downlink is over — closed by its handler or dead
 // — by closing; the handler returns on it.
 func (d *downlink) closed() <-chan struct{} {
 	return d.closedCh
 }
 
-// bound reports whether the stream is bound and alive.
+// bound reports whether the stream is bound and alive. It takes no lock:
+// Send holds the mutex across a network write, and the listener's unbound
+// scan reads this from the SYN path, where one stalled client must not
+// hold up every queue's admission.
 func (d *downlink) bound() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.live
+	return d.live.Load()
 }
 
 // timers runs the bind timeout and the keepalive, each checked at half its
@@ -223,7 +246,7 @@ func (d *downlink) timers() {
 // directly after moving the fake clock.
 func (d *downlink) checkBindTimeout() {
 	d.mu.Lock()
-	if d.dead || d.live || d.heldSince.IsZero() || d.now().Sub(d.heldSince) < d.bindBy {
+	if d.dead || d.live.Load() || d.heldSince.IsZero() || d.now().Sub(d.heldSince) < d.bindBy {
 		d.mu.Unlock()
 		return
 	}
@@ -239,7 +262,7 @@ func (d *downlink) checkBindTimeout() {
 // the fake clock.
 func (d *downlink) checkKeepalive() {
 	d.mu.Lock()
-	if !d.live || d.now().Sub(d.lastWrite) < d.keepalive {
+	if !d.live.Load() || d.now().Sub(d.lastWrite) < d.keepalive {
 		d.mu.Unlock()
 		return
 	}
@@ -300,7 +323,7 @@ func (d *downlink) writeLocked(msgs [][]byte) error {
 // onDead runs once. Called with mu held.
 func (d *downlink) dieLocked(cause error) {
 	d.dead = true
-	d.live = false
+	d.live.Store(false)
 	d.deadErr = cause
 	d.held, d.heldLen, d.heldSince = nil, 0, time.Time{}
 	errors.LogDebug(d.logCtx, "ymq: download stream of conn ", connIDTag(d.id), " died: ", cause)

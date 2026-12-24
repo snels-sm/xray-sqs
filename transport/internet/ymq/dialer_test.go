@@ -551,14 +551,27 @@ func TestServeDataBeforeSyn(t *testing.T) {
 	conn := NewConn(context.Background(), id, DirClientToServer, cfg, queueSender(fake, cfg.Up), false, false, context.Background())
 	t.Cleanup(func() { conn.Close() })
 
-	// The payload goes out first; the SYN only once the queue holds every
-	// data frame, so the poller sees them ahead of it.
+	// The payload goes out first and the SYN only once every data frame was
+	// sent, so the poller sees them ahead of it, whether it takes them
+	// before the SYN or in one batch with it. The sends are counted, not
+	// the queue: the poller drains the queue as fast as the frames land, so
+	// the queue's length is never a stable condition.
+	sent := make(chan struct{}, 16)
+	fake.OnSend = func(queueURL, _ string) {
+		if queueURL == cfg.Up {
+			sent <- struct{}{}
+		}
+	}
 	if _, err := conn.Write(payload); err != nil {
 		t.Fatalf("Write: %v", err)
 	}
-	waitUntil(t, "the three data frames on the up queue", func() bool {
-		return len(fake.Bodies(cfg.Up)) == 3
-	})
+	for range 3 {
+		select {
+		case <-sent:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for the three data frames to be sent")
+		}
+	}
 	if err := sendSYN(context.Background(), fake, cfg.Up, id); err != nil {
 		t.Fatalf("sendSYN: %v", err)
 	}
@@ -718,11 +731,69 @@ func TestListenerClose(t *testing.T) {
 		t.Fatalf("the closed listener left %d pollers registered", registryLen())
 	}
 	l := listener.(*Listener)
-	select {
-	case <-l.poller.done:
-	default:
-		t.Fatal("the released poller's loop is still running")
+	for i, p := range l.pollers {
+		select {
+		case <-p.done:
+		default:
+			t.Fatalf("released poller %d's loop is still running", i)
+		}
 	}
+
+	// The hybrid listener closes the same way, and its download stream
+	// listener and the conns' downlinks with it: a conn whose stream is
+	// bound and one that waits for its GET both end, the stream listener's
+	// closer runs once, and no table keeps an entry.
+	t.Run("hybrid", func(t *testing.T) {
+		cfg := hybridServerConfig(btKeys[0], btKeys[1])
+		fake := NewFakeQueue()
+		swapSeams(t, fake)
+		http := swapOpenHTTP(t)
+		serverConns := make(chan stat.Connection, 4)
+		hybrid, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
+		if err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+		l := hybrid.(*Listener)
+		a, b := testID(0x70), testID(0x71)
+		// A's GET is held before its SYN, so the SYN hands its handler the
+		// conn; B's never comes.
+		if _, _, refused := l.holdGet(a, 0, mustToken(t, btKeys[0], a)); refused != holdOK {
+			t.Fatalf("holdGet refused a GET with room: %v", refused)
+		}
+		sendFrame(t, fake, hybridQueueURL(0), clientSyn(a, ""))
+		sendFrame(t, fake, hybridQueueURL(1), clientSyn(b, ""))
+		conns := waitServerConns(t, serverConns, 2)
+		ca, cb := conns[a], conns[b]
+		da, db := l.entry(a).downlink, l.entry(b).downlink
+
+		if err := hybrid.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if err := hybrid.Close(); err != nil {
+			t.Fatalf("second Close: %v", err)
+		}
+
+		drainToReset(t, ca, 2*time.Second)
+		drainToReset(t, cb, 2*time.Second)
+		dlWaitClosed(t, da)
+		dlWaitClosed(t, db)
+		if got := http.closes.Load(); got != 1 {
+			t.Fatalf("the download stream listener's closer ran %d time(s), want 1", got)
+		}
+		if registryLen() != 0 {
+			t.Fatalf("the closed listener left %d pollers registered", registryLen())
+		}
+		for i, p := range l.pollers {
+			select {
+			case <-p.done:
+			default:
+				t.Fatalf("released poller %d's loop is still running", i)
+			}
+		}
+		if got := snapshotCounts(l); got != (listenerCounts{}) {
+			t.Fatalf("tables left after Close: %+v", got)
+		}
+	})
 }
 
 // TestListenerImmediateSYN serves a listener whose UP queue already holds
