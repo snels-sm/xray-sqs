@@ -643,6 +643,250 @@ func TestProvision(t *testing.T) {
 	})
 }
 
+// upQueueList builds the up_queues of a hybrid-server config: one entry
+// per reference, each with a distinct hmac key derived from the reference.
+func upQueueList(refs ...string) []*UpQueue {
+	list := make([]*UpQueue, 0, len(refs))
+	for _, ref := range refs {
+		list = append(list, &UpQueue{Queue: ref, HmacKey: "key-of-" + ref})
+	}
+	return list
+}
+
+// callsSnapshot returns the fake's per-method call counters as they stand.
+func callsSnapshot(admin *fakeAdmin) map[string]int {
+	admin.mu.Lock()
+	defer admin.mu.Unlock()
+	return maps.Clone(admin.counts)
+}
+
+// TestProvisionHybridList runs the hybrid-server form: one up queue per
+// client, each resolved like a pair's queue with the entry's hmac_key
+// copied beside the URL, in the config's order.
+func TestProvisionHybridList(t *testing.T) {
+	ctx := context.Background()
+	inOrder := map[string]string{attrRetention: "86400", attrVisibility: "30"}
+	lowRetention := map[string]string{attrRetention: "60", attrVisibility: "30"}
+	const (
+		clientBURL = "https://message-queue.api.cloud.yandex.net/fake-folder/client-b"
+		keyA       = "0123456789abcdef0123456789abcdef"
+		keyB       = "key-of-client-b-000000000001"
+	)
+
+	t.Run("a URL, a queue with a low retention and a missing one", func(t *testing.T) {
+		admin := newFakeAdmin()
+		admin.add("client-a", testUpURL, inOrder)
+		admin.add("client-b", clientBURL, lowRetention)
+		// The key length is Build's check: the list copies a short key as is.
+		cfg := &Config{UpQueues: []*UpQueue{
+			{Queue: testUpURL, HmacKey: keyA},     // by URL, in order: only read
+			{Queue: "client-b", HmacKey: keyB},    // by name, low retention: raised
+			{Queue: "client-c", HmacKey: "short"}, // missing: created
+		}}
+		res, lines, err := resolve(ctx, admin, cfg)
+		if err != nil {
+			t.Fatalf("ResolveQueues: %v", err)
+		}
+		if res.Up != "" || res.Down != "" {
+			t.Errorf("pair fields %q / %q, want both empty in the hybrid-server form", res.Up, res.Down)
+		}
+		wantURLs := []string{testUpURL, clientBURL, fakeQueueURL("client-c")}
+		wantKeys := []string{keyA, keyB, "short"}
+		if len(res.UpQueues) != len(wantURLs) {
+			t.Fatalf("UpQueues = %v, want %d entries in the config's order", res.UpQueues, len(wantURLs))
+		}
+		for i, q := range res.UpQueues {
+			if q.URL != wantURLs[i] {
+				t.Errorf("UpQueues[%d].URL = %q, want %q", i, q.URL, wantURLs[i])
+			}
+			if string(q.Key) != wantKeys[i] {
+				t.Errorf("UpQueues[%d].Key = %q, want the entry's hmac_key %q", i, q.Key, wantKeys[i])
+			}
+		}
+		wantCalls := map[string]int{"GetQueueUrl": 2, "GetQueueAttributes": 3, "CreateQueue": 1, "SetQueueAttributes": 1}
+		if got := callsSnapshot(admin); !reflect.DeepEqual(got, wantCalls) {
+			t.Errorf("admin calls = %v, want exactly %v", got, wantCalls)
+		}
+		wantAttrs := map[string]string{
+			"VisibilityTimeout":             "30",
+			"MessageRetentionPeriod":        "86400",
+			"MaximumMessageSize":            "262144",
+			"ReceiveMessageWaitTimeSeconds": "20",
+		}
+		if len(admin.creates) != 1 || admin.creates[0].name != "client-c" || !reflect.DeepEqual(admin.creates[0].attrs, wantAttrs) {
+			t.Errorf("CreateQueue calls = %+v, want one for client-c with %v", admin.creates, wantAttrs)
+		}
+		wantSet := map[string]string{attrRetention: "86400"}
+		if len(admin.sets) != 1 || admin.sets[0].queueURL != clientBURL || !reflect.DeepEqual(admin.sets[0].attrs, wantSet) {
+			t.Errorf("SetQueueAttributes calls = %+v, want one raising %s to %v", admin.sets, clientBURL, wantSet)
+		}
+		if got := logged(lines, LogInfo, "created queue"); got != 1 {
+			t.Errorf("created messages = %d, want 1: %v", got, lines)
+		}
+		if got := logged(lines, LogInfo, "raised from"); got != 1 {
+			t.Errorf("raised messages = %d, want 1: %v", got, lines)
+		}
+
+		if _, _, err := resolve(ctx, admin, cfg); err != nil {
+			t.Fatalf("second ResolveQueues: %v", err)
+		}
+		wantCalls = map[string]int{"GetQueueUrl": 4, "GetQueueAttributes": 6, "CreateQueue": 1, "SetQueueAttributes": 1}
+		if got := callsSnapshot(admin); !reflect.DeepEqual(got, wantCalls) {
+			t.Errorf("admin calls after the second run = %v, want exactly %v", got, wantCalls)
+		}
+	})
+
+	t.Run("an invalid name in the list is rejected before any call", func(t *testing.T) {
+		admin := newFakeAdmin()
+		_, _, err := resolve(ctx, admin, &Config{UpQueues: upQueueList("bad name!", "client-b")})
+		if err == nil || !strings.Contains(errText(err), "queue name") || !strings.Contains(errText(err), "up_queues[0]") {
+			t.Errorf("err = %v, want the first entry's name rejected", err)
+		}
+		if n := admin.total(); n != 0 {
+			t.Errorf("admin calls = %d, want 0", n)
+		}
+	})
+
+	t.Run("the shared checks reject both hybrid forms before any call", func(t *testing.T) {
+		cases := []struct {
+			name string
+			cfg  *Config
+			want string
+		}{
+			{"server: unknown mode", &Config{UpQueues: upQueueList("client-a"), Provision: "maybe"}, "unknown provision mode"},
+			{"server: retention below the range", &Config{UpQueues: upQueueList("client-a"), RetentionSecs: 30}, "retentionSecs"},
+			{"client: unknown mode", &Config{Up: testUpURL, Provision: "maybe"}, "unknown provision mode"},
+			{"client: retention below the range", &Config{Up: testUpURL, RetentionSecs: 30}, "retentionSecs"},
+		}
+		for _, c := range cases {
+			t.Run(c.name, func(t *testing.T) {
+				admin := newFakeAdmin()
+				_, _, err := resolve(ctx, admin, c.cfg)
+				if err == nil || !strings.Contains(errText(err), c.want) {
+					t.Errorf("err = %v, want the %q complaint", err, c.want)
+				}
+				if n := admin.total(); n != 0 {
+					t.Errorf("admin calls = %d, want 0", n)
+				}
+			})
+		}
+	})
+}
+
+// TestProvisionHybridDuplicateURL runs the one misconfiguration of the list
+// the service cannot catch: two entries that resolve to one queue, by name
+// or by URL in any mix, so the clients would read back each other's frames.
+// The list stops at the second entry; a third one is never touched.
+func TestProvisionHybridDuplicateURL(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name string
+		mode string
+		refs []string
+		want map[string]int
+	}{
+		{"two names, provision off", ProvisionOff, []string{"client-a", "client-a", "client-c"}, map[string]int{"GetQueueUrl": 2}},
+		{"a name and a URL, provision off", ProvisionOff, []string{"client-a", testUpURL, "client-c"}, map[string]int{"GetQueueUrl": 1}},
+		{"two URLs, provision off", ProvisionOff, []string{testUpURL, testUpURL, "client-c"}, map[string]int{}},
+		{"a name and a URL in ensure", ProvisionEnsure, []string{"client-a", testUpURL, "client-c"}, map[string]int{"GetQueueUrl": 1, "GetQueueAttributes": 2}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			admin := newFakeAdmin()
+			admin.add("client-a", testUpURL, map[string]string{attrRetention: "86400", attrVisibility: "30"})
+			_, _, err := resolve(ctx, admin, &Config{UpQueues: upQueueList(c.refs...), Provision: c.mode})
+			if err == nil || !strings.Contains(errText(err), "two up queues resolve to the same URL") || !strings.Contains(errText(err), testUpURL) {
+				t.Errorf("err = %v, want the duplicate-URL complaint naming %s", err, testUpURL)
+			}
+			if got := callsSnapshot(admin); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("admin calls = %v, want exactly %v: nothing beyond the two references, client-c never touched", got, c.want)
+			}
+		})
+	}
+}
+
+// TestProvisionHybridClientOffURL runs the hybrid-client form with provision
+// off and up given by URL: nothing is called, so admin may be nil.
+func TestProvisionHybridClientOffURL(t *testing.T) {
+	ctx := context.Background()
+	cfg := &Config{Up: testUpURL, HmacKey: "0123456789abcdef", Provision: ProvisionOff}
+
+	t.Run("a nil admin is fine", func(t *testing.T) {
+		res, lines, err := resolve(ctx, nil, cfg)
+		if err != nil {
+			t.Fatalf("ResolveQueues: %v", err)
+		}
+		if res.Up != testUpURL || res.Down != "" || len(res.UpQueues) != 0 {
+			t.Errorf("resolved %+v, want up alone as given", res)
+		}
+		if len(lines) != 0 {
+			t.Errorf("logged %v, want silence", lines)
+		}
+	})
+
+	t.Run("a fake admin is not called", func(t *testing.T) {
+		admin := newFakeAdmin()
+		res, _, err := resolve(ctx, admin, cfg)
+		if err != nil {
+			t.Fatalf("ResolveQueues: %v", err)
+		}
+		if res.Up != testUpURL {
+			t.Errorf("resolved %q, want the URL as given", res.Up)
+		}
+		if n := admin.total(); n != 0 {
+			t.Errorf("admin calls = %d, want 0", n)
+		}
+	})
+}
+
+// TestProvisionHybridClientEnsureResolvesUp runs the hybrid-client form in
+// ensure: up is resolved and repaired like a pair's queue, and the absence
+// of a down queue means nothing else is touched.
+func TestProvisionHybridClientEnsureResolvesUp(t *testing.T) {
+	ctx := context.Background()
+	lowRetention := map[string]string{attrRetention: "60", attrVisibility: "30"}
+
+	t.Run("ensure raises a low retention of up", func(t *testing.T) {
+		admin := newFakeAdmin()
+		admin.add("client-up", testUpURL, lowRetention)
+		res, lines, err := resolve(ctx, admin, &Config{Up: "client-up", HmacKey: "0123456789abcdef"})
+		if err != nil {
+			t.Fatalf("ResolveQueues: %v", err)
+		}
+		if res.Up != testUpURL || res.Down != "" || len(res.UpQueues) != 0 {
+			t.Errorf("resolved %+v, want up alone with the service's URL", res)
+		}
+		want := map[string]int{"GetQueueUrl": 1, "GetQueueAttributes": 1, "SetQueueAttributes": 1}
+		if got := callsSnapshot(admin); !reflect.DeepEqual(got, want) {
+			t.Errorf("admin calls = %v, want exactly %v", got, want)
+		}
+		if len(admin.sets) != 1 || admin.sets[0].queueURL != testUpURL {
+			t.Errorf("SetQueueAttributes calls = %+v, want one raising %s", admin.sets, testUpURL)
+		}
+		if got := logged(lines, LogInfo, "raised from"); got != 1 {
+			t.Errorf("raised messages = %d, want 1: %v", got, lines)
+		}
+	})
+
+	t.Run("a name with provision off goes through GetQueueUrl only", func(t *testing.T) {
+		admin := newFakeAdmin()
+		admin.add("client-up", testUpURL, lowRetention)
+		res, lines, err := resolve(ctx, admin, &Config{Up: "client-up", HmacKey: "0123456789abcdef", Provision: ProvisionOff})
+		if err != nil {
+			t.Fatalf("ResolveQueues: %v", err)
+		}
+		if res.Up != testUpURL {
+			t.Errorf("resolved %q, want the URL from the service", res.Up)
+		}
+		if want := map[string]int{"GetQueueUrl": 1}; !reflect.DeepEqual(callsSnapshot(admin), want) || len(lines) != 0 {
+			t.Errorf("admin calls = %v and logged %v, want exactly GetQueueUrl once and silence", callsSnapshot(admin), lines)
+		}
+		if got := admin.queues["client-up"].attrs[attrRetention]; got != "60" {
+			t.Errorf("retention = %s, want 60: provision off never raises it", got)
+		}
+	})
+}
+
 func TestProvisionAdminClient(t *testing.T) {
 	ctx := context.Background()
 
