@@ -32,9 +32,11 @@ const (
 	// serviceTransport ends a request that makes no progress for stall, so
 	// stall stays well above the whole wait.
 	ymqStall = 60 * time.Second
-	// ymqMaxConns bounds the pool towards the queue endpoint; a poller is
-	// mostly serial and the send concurrency is small.
-	ymqMaxConns = 16
+	// ymqMaxConns bounds the pool towards the queue endpoint. The pool is
+	// built per QueueClient (newSqsQueue in sqs.go:129-144) and all N pollers
+	// of a hybrid listener share one client, so 64 is sized as N×loops +
+	// Σ(conns)×sendConcurrency + headroom.
+	ymqMaxConns = 64
 
 	// sqsBatchMaxEntries is the entry limit of an SQS batch call.
 	sqsBatchMaxEntries = 10
