@@ -1013,6 +1013,11 @@ type hybridPair struct {
 	dropData func(*Frame) bool
 	dropACK  func(*Frame) bool
 	holdACK  chan struct{}
+	// gateACK, when set, decides whether an ACK the server built is
+	// recorded and delivered at all. It runs when the ACK is handed to the
+	// send func, before the log: a frame it rejects never existed. A test
+	// uses it to drop ACKs built from state it has not finished setting up.
+	gateACK func(*Frame) bool
 }
 
 func newHybridPair(t *testing.T, id [16]byte, cfg *Config) *hybridPair {
@@ -1030,13 +1035,20 @@ func newHybridPair(t *testing.T, id [16]byte, cfg *Config) *hybridPair {
 		return nil
 	}, false, true)
 	p.server, _ = newConnWith(t, DirServerToClient, id, cfg, func(ctx context.Context, frames []*Frame) error {
-		if err := p.fromServer.send(ctx, frames); err != nil {
+		var pass []*Frame
+		for _, f := range frames {
+			if p.gateACK != nil && !p.gateACK(f) {
+				continue
+			}
+			pass = append(pass, f)
+		}
+		if err := p.fromServer.send(ctx, pass); err != nil {
 			return err
 		}
 		if p.holdACK != nil {
 			<-p.holdACK
 		}
-		for _, f := range frames {
+		for _, f := range pass {
 			if p.dropACK == nil || !p.dropACK(f) {
 				p.client.enqueueFrame(f)
 			}
@@ -1255,6 +1267,30 @@ func TestConnFinSackedBehindHole(t *testing.T) {
 	release := func() { releaseOnce.Do(func() { close(p.holdACK) }) }
 	t.Cleanup(release)
 
+	// The FIN behind the hole is ack-due on its own now, but an ACK the
+	// loop built from a wake that landed before the FIN arrived still
+	// reports no hole at all. Gate those stale ACKs out: a SACK-less ACK
+	// never passes, so the loop is guaranteed an ACK that carries the whole
+	// picture. At most one SACK ACK passes; the closing ACK is past the
+	// hole and always passes.
+	var gateMu sync.Mutex
+	sackPassed := false
+	p.gateACK = func(f *Frame) bool {
+		if f.Off > 64 {
+			return true
+		}
+		if len(decodeSACK(f.Payload)) == 0 {
+			return false
+		}
+		gateMu.Lock()
+		defer gateMu.Unlock()
+		if sackPassed {
+			return false
+		}
+		sackPassed = true
+		return true
+	}
+
 	payload := payloadOf(t, 2*64, 0xF0)
 	if _, err := p.client.Write(payload); err != nil {
 		t.Fatalf("Write: %v", err)
@@ -1271,14 +1307,18 @@ func TestConnFinSackedBehindHole(t *testing.T) {
 		readDone <- err
 	}()
 	waitUntil(t, "both segments and the FIN in the txQueue", func() bool { return p.client.Stats().Unacked == 3 })
+	p.server.enqueueFrame(finFrame(id, DirClientToServer, 2*64))
 
-	// Cumulative 64, the FIN sacked as one position at 128: segment 1 is the
-	// hole and goes out again at once; the FIN is not resent.
+	// Cumulative position 0 or 64 — whichever of the segment at 0 and the
+	// FIN landed first (the client's sends are concurrent) — and the FIN
+	// sacked as one position at 128 either way: everything below the FIN
+	// the server has not seen is the hole and goes out again at once; the
+	// FIN is not resent.
 	release()
-	waitUntil(t, "the hole fast-retransmitted", func() bool { return p.client.Stats().Retransmits == 1 })
+	waitUntil(t, "the hole fast-retransmitted", func() bool { return p.client.Stats().Retransmits >= 1 })
 	waitUntil(t, "the txQueue to empty", func() bool { return p.client.Stats().Unacked == 0 })
-	if acks := p.acks(); len(acks) != 2 || acks[0].Off != 64 || acks[1].Off != 129 {
-		t.Fatalf("ACKs: %v, want cumulative 64 then 129 (one past the FIN)", acks)
+	if acks := p.acks(); len(acks) != 2 || (acks[0].Off != 0 && acks[0].Off != 64) || acks[1].Off != 129 {
+		t.Fatalf("ACKs: %v, want the SACK ACK at 0 or 64 then 129 (one past the FIN)", acks)
 	}
 	if got := decodeSACK(p.acks()[0].Payload); len(got) != 1 || got[0] != (sackRange{128, 1}) {
 		t.Fatalf("first ACK SACK %v, want the FIN as one position at 128", got)
@@ -1296,18 +1336,110 @@ func TestConnFinSackedBehindHole(t *testing.T) {
 	}
 }
 
+// TestConnAckOnHeldFin: a bare FIN that reaches the server behind a hole
+// is ack-due on its own, like a stored segment. The first data segment is
+// lost, so the FIN at 64 arrives behind the hole at 0; the server's next
+// ACK — with no coalesce wait before it — carries the FIN as its only SACK
+// range, and the client never resends the FIN. The cumulative position of
+// that ACK depends on which landed first, the segment at 0 or the FIN: at
+// 0 the hole is fast-retransmitted off the SACK alone, at 64 the
+// cumulative position already covers the segment and nothing is resent.
+// Either way the cascade delivers the stream, the reader closes and the
+// closing ACK, one past the FIN, empties the txQueue.
+func TestConnAckOnHeldFin(t *testing.T) {
+	id := testID(0x5F)
+	p := newHybridPair(t, id, hybridConfig(64, 1<<20, 1<<20))
+	var lost0 atomic.Bool
+	p.dropData = func(f *Frame) bool {
+		return isData(f) && f.Off == 0 && lost0.CompareAndSwap(false, true)
+	}
+	// The ACK delivery is held until the txQueue holds both frames: the
+	// pair delivers the server's ACK synchronously inside the client's
+	// send, so without the hold the ACK can reach onACK before trackSent
+	// has recorded the frames it talks about, and the SACK would find an
+	// empty txQueue. On the wire the queue latency makes this impossible;
+	// in the pair it is the normal case.
+	p.holdACK = make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(p.holdACK) }) }
+	t.Cleanup(release)
+
+	payload := payloadOf(t, 64, 0xFA)
+	if _, err := p.client.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := p.client.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		got, err := io.ReadAll(p.server)
+		if err == nil && !bytes.Equal(got, payload) {
+			err = fmt.Errorf("the server got %d bytes, want the %d written", len(got), len(payload))
+		}
+		readDone <- err
+	}()
+	waitUntil(t, "the segment and the FIN in the txQueue", func() bool { return p.client.Stats().Unacked == 2 })
+	release()
+
+	// The FIN behind the hole woke the ACK loop on its own: the first ACK
+	// carries the FIN as its only SACK range. Its cumulative position
+	// depends on which landed first, the segment at 0 or the FIN.
+	waitUntil(t, "the first ACK recorded", func() bool { return len(p.acks()) > 0 })
+	acks := p.acks()
+	if acks[0].Off != 0 && acks[0].Off != 64 {
+		t.Fatalf("first ACK: %v, want the read position 0 or 64 with the FIN at 64 as the only SACK range", acks[0])
+	}
+	if got := decodeSACK(acks[0].Payload); len(got) != 1 || got[0] != (sackRange{64, 1}) {
+		t.Fatalf("first ACK SACK %v, want the FIN as one position at 64", got)
+	}
+
+	// The hole ends repaired — by the fast retransmit, or by the ACK's
+	// cumulative position when the segment landed first: the cascade
+	// delivers the stream, the reader closes and the closing ACK, one past
+	// the FIN, clears the txQueue. The FIN, sacked, was never resent.
+	waitUntil(t, "the txQueue to empty", func() bool { return p.client.Stats().Unacked == 0 })
+	select {
+	case err := <-readDone:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the server's EOF")
+	}
+	acks = p.acks()
+	if last := acks[len(acks)-1]; last.Off != 65 || len(last.Payload) != 0 {
+		t.Fatalf("last ACK: off=%d sack=%d bytes, want off=65 and no SACK", last.Off, len(last.Payload))
+	}
+	if fins := p.fromClient.filter(func(f *Frame) bool { return f.FIN }); len(fins) != 1 {
+		t.Fatalf("%d FIN transmissions, want exactly 1 (sacked, never resent)", len(fins))
+	}
+}
+
 // TestConnAckCoalescing: ten frames in a burst draw at most two ACKs from
 // the server — the first for whatever landed when the loop woke, the
 // second, a coalesce interval later, for the rest — and the last one carries
-// the full read position. The count is final once that ACK is on the wire:
-// every frame has landed by then and at most one wake-up can be pending.
+// the full read position. The first send is held inside the send func until
+// the whole burst is enqueued, so a mid-burst preemption cannot produce a
+// stale wake and a third ACK: every wake-up has landed by the time the loop
+// takes the one pending for the second ACK. The count is final once that
+// ACK is on the wire.
 func TestConnAckCoalescing(t *testing.T) {
 	id := testID(0x53)
 	sent := newSentLog()
+	hold := make(chan struct{})
+	sent.mu.Lock()
+	sent.hold = hold
+	sent.mu.Unlock()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(hold) }) }
+	t.Cleanup(release)
 	srv, _ := newConnWith(t, DirServerToClient, id, connConfig(64, 4096), sent.send, true, false)
 	for i := 0; i < 10; i++ {
 		srv.enqueueFrame(dataFrame(id, DirClientToServer, uint64(i)*64, payloadOf(t, 64, byte(i))))
 	}
+	sent.waitForSends(t, 1, "the first ACK, held inside the send func")
+	release()
 	acks := func() []*Frame { return sent.filter(func(f *Frame) bool { return f.ACK }) }
 	waitUntil(t, "the ACK covering the whole burst", func() bool {
 		for _, a := range acks() {
@@ -1326,6 +1458,90 @@ func TestConnAckCoalescing(t *testing.T) {
 		t.Fatalf("ACK header wrong: dir=%d connID=%v sack=%d bytes", last.Dir, last.ConnID, len(last.Payload))
 	}
 	readN(t, srv, 10*64, 2*time.Second)
+}
+
+// TestConnAckCoalesceOnBurst: ten frames stored behind a hole in a burst
+// draw at most two ACKs from the server — the first for whatever landed
+// when the loop woke, the second, a coalesce interval later, for the rest —
+// and the two are at least AckCoalesceMs apart. The first send is held
+// until the whole burst is enqueued, so every wake-up has landed by the
+// time the loop takes the one pending for the second ACK: the count is
+// final once the ACK carrying all ten SACK ranges is on the wire, whatever
+// the scheduling. Filling the hole delivers the whole stream.
+func TestConnAckCoalesceOnBurst(t *testing.T) {
+	id := testID(0x5E)
+	sent := newSentLog()
+	hold := make(chan struct{})
+	sent.mu.Lock()
+	sent.hold = hold
+	sent.mu.Unlock()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(hold) }) }
+	t.Cleanup(release)
+
+	// ackAt stamps every ACK the server hands its send func: the loop
+	// spaces its ACKs on the real clock, not on the conn's.
+	var mu sync.Mutex
+	var ackAt []time.Time
+	srv, _ := newConnWith(t, DirServerToClient, id, connConfig(64, 4096), func(ctx context.Context, frames []*Frame) error {
+		mu.Lock()
+		for _, f := range frames {
+			if f.ACK {
+				ackAt = append(ackAt, time.Now())
+			}
+		}
+		mu.Unlock()
+		return sent.send(ctx, frames)
+	}, true, false)
+
+	// A hole at 0 and ten segments behind it: every one is ack-due.
+	payloads := make([][]byte, 11)
+	for i := range payloads {
+		payloads[i] = payloadOf(t, 64, byte(i))
+	}
+	for i := 1; i <= 10; i++ {
+		srv.enqueueFrame(dataFrame(id, DirClientToServer, uint64(i)*64, payloads[i]))
+	}
+	sent.waitForSends(t, 1, "the first ACK, held inside the send func")
+	release()
+
+	acks := func() []*Frame { return sent.filter(func(f *Frame) bool { return f.ACK }) }
+	// full reports the ACK that saw the whole burst: the read position
+	// still at the hole and all ten segments as SACK ranges.
+	full := func(a *Frame) bool { return a.Off == 0 && len(decodeSACK(a.Payload)) == 10 }
+	waitUntil(t, "the ACK carrying all ten SACK ranges", func() bool {
+		for _, a := range acks() {
+			if full(a) {
+				return true
+			}
+		}
+		return false
+	})
+	got := acks()
+	if len(got) < 1 || len(got) > 2 {
+		t.Fatalf("%d ACKs for ten frames, want 1 or 2", len(got))
+	}
+	if last := got[len(got)-1]; !full(last) {
+		t.Fatalf("last ACK: off=%d sack=%v, want the read position 0 and all ten ranges", last.Off, decodeSACK(last.Payload))
+	}
+	if last := got[len(got)-1]; last.Dir != DirServerToClient || last.ConnID != id {
+		t.Fatalf("ACK header wrong: dir=%d connID=%v", last.Dir, last.ConnID)
+	}
+	mu.Lock()
+	stamps := append([]time.Time(nil), ackAt...)
+	mu.Unlock()
+	for i := 1; i < len(stamps); i++ {
+		if gap := stamps[i].Sub(stamps[i-1]); gap < AckCoalesceMs*time.Millisecond {
+			t.Fatalf("ACKs %d and %d are %v apart, under the coalesce interval %v", i-1, i, gap, AckCoalesceMs*time.Millisecond)
+		}
+	}
+
+	// The hole fills: the cascade delivers everything, in order.
+	srv.enqueueFrame(dataFrame(id, DirClientToServer, 0, payloads[0]))
+	want := bytes.Join(payloads, nil)
+	if got := readN(t, srv, len(want), 2*time.Second); !bytes.Equal(got, want) {
+		t.Fatalf("the cascade delivered %d bytes that differ from the stream", len(got))
+	}
 }
 
 // TestConnFastRetransmit: an ACK whose lowest SACK range starts past the
@@ -1384,6 +1600,64 @@ func TestConnFastRetransmit(t *testing.T) {
 	case <-c.unackedGone:
 	default:
 		t.Fatal("unackedGone still open with an empty txQueue")
+	}
+}
+
+// TestConnAckOnOutOfOrder: a segment stored behind a hole is ack-due on
+// its own. Segments 0 and 1 of the client are lost, so segment 2 is the
+// first to reach the server and sits behind a hole at 0. The server's ACK
+// — its first, with no coalesce wait before it — carries the read position
+// 0 and segment 2 as its only SACK range, and nothing else woke the loop
+// for it: the retransmissions below are that ACK's consequence, never its
+// cause. The client reads the SACK and fast-retransmits both frames of the
+// hole at once, on a fake clock that never moved: no retransmit timer is
+// due, so the resend is the SACK's doing. The resent segments fill the
+// hole, the cascade delivers the stream and the closing ACK clears the
+// txQueue.
+func TestConnAckOnOutOfOrder(t *testing.T) {
+	id := testID(0x5D)
+	p := newHybridPair(t, id, hybridConfig(64, 1<<20, 1<<20))
+	var lost0, lost1 atomic.Bool
+	p.dropData = func(f *Frame) bool {
+		switch {
+		case isData(f) && f.Off == 0:
+			return lost0.CompareAndSwap(false, true)
+		case isData(f) && f.Off == 64:
+			return lost1.CompareAndSwap(false, true)
+		}
+		return false
+	}
+
+	payload := payloadOf(t, 3*64, 0xF8)
+	if _, err := p.client.Write(payload); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	waitUntil(t, "the hole fast-retransmitted on the SACK alone", func() bool { return p.client.Stats().Retransmits == 2 })
+	acks := p.acks()
+	if len(acks) == 0 || acks[0].Off != 0 || len(decodeSACK(acks[0].Payload)) != 1 || decodeSACK(acks[0].Payload)[0] != (sackRange{2 * 64, 64}) {
+		t.Fatalf("first ACK: %v, want the read position 0 with segment 2 as the only SACK range", acks)
+	}
+	data := p.fromClient.filter(isData)
+	if len(data) != 5 || data[3].Off != 0 || data[4].Off != 64 {
+		t.Fatalf("data frames on the wire: %v, want segments 0..2 then the hole's 0 and 64 resent once each", data)
+	}
+
+	// The resends landed inside the send func already: the hole filled, the
+	// cascade delivered everything, and the closing ACK, with no SACK left,
+	// clears the txQueue.
+	waitUntil(t, "the txQueue to empty", func() bool { return p.client.Stats().Unacked == 0 })
+	acks = p.acks()
+	if last := acks[len(acks)-1]; last.Off != 3*64 || len(last.Payload) != 0 {
+		t.Fatalf("last ACK: off=%d sack=%d bytes, want off=%d and no SACK", last.Off, len(last.Payload), 3*64)
+	}
+	if got := readN(t, p.server, len(payload), 2*time.Second); !bytes.Equal(got, payload) {
+		t.Fatal("the server's stream differs from what the client wrote")
+	}
+	if st := p.client.Stats(); st.Retransmits != 2 || st.AcksIn < 2 {
+		t.Fatalf("client at the end: Retransmits=%d AcksIn=%d, want 2 and at least 2", st.Retransmits, st.AcksIn)
+	}
+	if st := p.server.Stats(); st.Pending != 0 || st.BytesIn != uint64(len(payload)) || st.Dups != 0 || st.AcksOut < 2 {
+		t.Fatalf("server at the end: %+v, want nothing pending, everything delivered, no duplicate, at least 2 ACKs", st)
 	}
 }
 

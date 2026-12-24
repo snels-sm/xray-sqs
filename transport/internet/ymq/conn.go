@@ -132,8 +132,8 @@ type Conn struct {
 	logCtx  context.Context
 
 	// sendACKs is the hybrid server: every advance of the read position,
-	// dropped duplicate and FIN reaches the peer as an ACK, sent by the
-	// ackLoop goroutine.
+	// dropped duplicate, segment stored behind a hole and FIN reaches the
+	// peer as an ACK, sent by the ackLoop goroutine.
 	sendACKs bool
 	// trackSends is the hybrid client: data frames and the FIN stay in the
 	// txQueue until the peer's ACK covers them; the retransmit timer and
@@ -386,8 +386,10 @@ func (c *Conn) accept(body string) bool {
 // that tracks its sends (a pair-mode conn has none and ignores it);
 // everything else goes through the offset state machine, and a conn that
 // acknowledges its receives is woken for an ACK when the read position
-// advanced, a duplicate was dropped or the FIN closed the reader — the
-// duplicate case is what repairs a lost ACK.
+// advanced, a duplicate was dropped, the FIN closed the reader or a new
+// segment was stored behind a hole — the duplicate case is what repairs a
+// lost ACK, the stored case is what tells the peer which hole to fast
+// retransmit.
 //
 // Memory safety of the reorder buffer: an out-of-order frame is kept, since
 // the queue message is already deleted, until pendingBytes crosses
@@ -458,8 +460,17 @@ func (c *Conn) enqueueFrame(f *Frame) {
 // handleDataLocked runs the offset state machine for a data or FIN frame.
 // It reports whether the frame owes the peer an ACK and whether it pushed
 // the reorder buffer over the hard cap. It must be called with recvMu held.
+// A frame owes an ACK when the read position advanced, a duplicate was
+// dropped, the FIN closed the reader or a new segment was stored behind a
+// hole: the ACK of a stored segment carries its SACK range, which is what
+// makes the peer fast-retransmit the hole instead of waiting out its
+// ackTimeout, so the stored case must not wait for another event to wake
+// the loop. A FIN remembered behind a hole owes the same ACK, with the FIN
+// as one SACK position. A duplicate of a pending segment owes one too, as
+// every duplicate does.
 func (c *Conn) handleDataLocked(f *Frame) (ackDue, overCap bool) {
 	dupsBefore, offBefore, closedBefore := c.dups, c.nextOff, c.finClosed
+	finHeld := false
 
 	if c.finClosed {
 		// Anything after the delivered end of the stream is a retransmission
@@ -476,10 +487,13 @@ func (c *Conn) handleDataLocked(f *Frame) (ackDue, overCap bool) {
 		}
 		// The FIN must sit in sequence: remember where the stream ends and
 		// close the reader once the cascade reaches it. A FIN whose end is
-		// exactly the read position closes immediately below.
+		// exactly the read position closes immediately below. A FIN held
+		// behind a hole owes its own ACK, like a stored segment: it is one
+		// SACK position the peer must not resend while the hole is open.
 		finAt := end
 		c.finAt = &finAt
 		c.finSetAt = c.currentTime()
+		finHeld = finAt > c.nextOff
 	}
 
 	if _, dup := c.pending[f.Off]; dup {
@@ -487,7 +501,7 @@ func (c *Conn) handleDataLocked(f *Frame) (ackDue, overCap bool) {
 		return true, false
 	}
 
-	off, payload := f.Off, f.Payload
+	off, payload, stored := f.Off, f.Payload, false
 	if len(payload) > 0 {
 		if off+uint64(len(payload)) <= c.nextOff {
 			if !f.FIN {
@@ -508,13 +522,15 @@ func (c *Conn) handleDataLocked(f *Frame) (ackDue, overCap bool) {
 			// fills — the queue message is gone, so dropping it would be a
 			// permanent hole. In the pair mode only the gap timer ends the
 			// wait; in the hybrid mode the peer resends the hole once this
-			// side's ACK reports it. The buffer is bounded by the hard cap
-			// below, not by the cap times the gap timeout.
+			// side's ACK reports it, and this frame is what wakes the loop for
+			// that ACK. The buffer is bounded by the hard cap below, not by
+			// the cap times the gap timeout.
 			// Copy before the poller deletes the queue message.
 			data := make([]byte, len(payload))
 			copy(data, payload)
 			c.pending[off] = &pendingSeg{data: data, at: c.currentTime()}
 			c.pendingBytes += len(data)
+			stored = true
 			if c.pendingBytes > c.capBytes && !c.capExceeded {
 				c.capExceeded = true
 				overCap = true
@@ -527,7 +543,7 @@ func (c *Conn) handleDataLocked(f *Frame) (ackDue, overCap bool) {
 		c.readPipeW.Close()
 		c.finClosed = true
 	}
-	return c.dups != dupsBefore || c.nextOff != offBefore || c.finClosed != closedBefore, overCap
+	return stored || finHeld || c.dups != dupsBefore || c.nextOff != offBefore || c.finClosed != closedBefore, overCap
 }
 
 // deliverLocked delivers payload at the read position and then cascades over
