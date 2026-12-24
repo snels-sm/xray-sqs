@@ -1129,6 +1129,9 @@ func TestConnAckRetransmit(t *testing.T) {
 		if st := p.client.Stats(); st.Retransmits != n || st.AcksIn != 1 {
 			t.Fatalf("client after the re-ACK: Retransmits=%d AcksIn=%d, want %d and 1", st.Retransmits, st.AcksIn, n)
 		}
+		// sendACK counts the ACK only after the send func returns; the
+		// len(p.acks()) sync above fires inside it.
+		waitUntil(t, "the server's second ACK counted", func() bool { return p.server.Stats().AcksOut == 2 })
 		if st := p.server.Stats(); st.AcksOut != 2 || st.Dups != n-1 {
 			t.Fatalf("server after the resend: AcksOut=%d Dups=%d, want 2 and %d", st.AcksOut, st.Dups, n-1)
 		}
@@ -1892,6 +1895,16 @@ func TestConnCancelWhileWindowBlocked(t *testing.T) {
 
 	cancel()
 	readReset(t, c, 2*time.Second)
+	// teardown drops the txQueue (Unacked == 0) before it closes
+	// unackedGone; both are only guaranteed together.
+	waitUntil(t, "the txQueue dropped and unackedGone closed", func() bool {
+		select {
+		case <-c.unackedGone:
+			return c.Stats().Unacked == 0
+		default:
+			return false
+		}
+	})
 	if st := c.Stats(); st.Unacked != 0 || sent.count() != 1 {
 		t.Fatalf("after the cancel: Unacked=%d sent=%d, want 0 and only the first segment", st.Unacked, sent.count())
 	}
