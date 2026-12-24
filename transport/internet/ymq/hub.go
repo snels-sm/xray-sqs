@@ -152,7 +152,7 @@ func (l *Listener) openSyn(f *Frame) bool {
 	if held != nil {
 		held.timer.Stop()
 	}
-	conn := NewConn(l.ctx, f.ConnID, DirServerToClient, l.cfg, queueSender(l.client, l.queues.Down), l.logCtx)
+	conn := NewConn(l.ctx, f.ConnID, DirServerToClient, l.cfg, queueSender(l.client, l.queues.Down), false, false, l.logCtx)
 	sink := &connSink{conn: conn}
 	if !l.poller.register(f.ConnID, sink) {
 		// A conn with this id is already tracked: the second SYN of a
@@ -180,14 +180,14 @@ func (l *Listener) openSyn(f *Frame) bool {
 		l.drop(f.ConnID)
 	}()
 	l.addConn(conn)
-	conn.enqueue(f)
+	conn.enqueueFrame(f)
 	if held != nil {
 		// The held frames hit the hub before the SYN but carry arbitrary
 		// offsets; the conn's reorder buffer puts them in stream order.
 		frames := held.frames
 		sort.SliceStable(frames, func(i, j int) bool { return frames[i].Off < frames[j].Off })
 		for _, hf := range frames {
-			conn.enqueue(hf)
+			conn.enqueueFrame(hf)
 		}
 	}
 	return true
@@ -204,7 +204,7 @@ func (l *Listener) holdPreSyn(f *Frame) bool {
 	l.mu.Lock()
 	if conn := l.conns[f.ConnID]; conn != nil {
 		l.mu.Unlock()
-		conn.enqueue(f)
+		conn.enqueueFrame(f)
 		return true
 	}
 	if l.closed {

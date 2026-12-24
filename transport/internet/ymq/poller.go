@@ -55,7 +55,7 @@ func (s *connSink) accept(body string) bool {
 		default:
 		}
 	}
-	s.conn.enqueue(f)
+	s.conn.enqueueFrame(f)
 	return true
 }
 

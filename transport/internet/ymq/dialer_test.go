@@ -548,9 +548,7 @@ func TestServeDataBeforeSyn(t *testing.T) {
 
 	id := testID(21)
 	payload := payloadOf(t, 3*4096, 0x5A)
-	conn := NewConn(context.Background(), id, DirClientToServer, cfg, func(ctx context.Context, bodies []string) error {
-		return fake.SendMessageBatch(ctx, cfg.Up, bodies)
-	}, context.Background())
+	conn := NewConn(context.Background(), id, DirClientToServer, cfg, queueSender(fake, cfg.Up), false, false, context.Background())
 	t.Cleanup(func() { conn.Close() })
 
 	// The payload goes out first; the SYN only once the queue holds every

@@ -42,12 +42,26 @@ func clientConfigOf(cfg *Config) ClientConfig {
 	}.WithDefaults()
 }
 
-// queueSender is a Conn's SendFunc for one outgoing queue: the conn
-// batches to at most sqsBatchMaxEntries bodies, the client chunks again
-// as a second guard.
+// queueSender is a Conn's SendFunc for one outgoing queue: it encodes the
+// frames and sends the bodies in batch calls of at most sqsBatchMaxEntries
+// entries; the client chunks again by bytes as a second guard.
 func queueSender(client QueueClient, queueURL string) SendFunc {
-	return func(ctx context.Context, bodies []string) error {
-		return client.SendMessageBatch(ctx, queueURL, bodies)
+	return func(ctx context.Context, frames []*Frame) error {
+		for start := 0; start < len(frames); start += sqsBatchMaxEntries {
+			end := min(start+sqsBatchMaxEntries, len(frames))
+			bodies := make([]string, 0, end-start)
+			for _, f := range frames[start:end] {
+				body, err := Encode(f)
+				if err != nil {
+					return err
+				}
+				bodies = append(bodies, body)
+			}
+			if err := client.SendMessageBatch(ctx, queueURL, bodies); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 }
 
@@ -123,7 +137,7 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 			poller.release()
 			return nil, err
 		}
-		conn := NewConn(ctx, id, DirClientToServer, cfg, queueSender(client, queues.Up), ctx)
+		conn := NewConn(ctx, id, DirClientToServer, cfg, queueSender(client, queues.Up), false, false, ctx)
 		sink := &connSink{conn: conn, syn: make(chan struct{}, 1)}
 		if !poller.register(id, sink) {
 			// Random 16 bytes colliding with a live conn: drop this one,
