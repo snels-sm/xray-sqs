@@ -30,33 +30,33 @@ func httpID(n byte) [16]byte {
 	return id
 }
 
-// heldRequest is one GET the fake source holds for a conn.
-type heldRequest struct {
-	id     [16]byte
-	keyIdx int
-	token  BindToken
-	w      streamWriter
-}
-
 // fakeBindSource is the listener's stand-in for the HTTP hub: its keys, a
 // registry of entries by conn id, and the held GETs under heldGETCap. Every
 // hold is reported on held, so tests wait on a channel instead of guessing.
+// missOnce makes the next lookup of a conn miss it — the SYN landing between
+// the handler's lookup and its hold — and close shuts it like a closed
+// listener.
 type fakeBindSource struct {
 	keyList [][]byte
-	held    chan heldRequest
+	held    chan *heldStream
 	lookups int // entry calls, under mu
 
 	mu      sync.Mutex
 	entries map[[16]byte]*connEntry
-	heldMap map[[16]byte]heldRequest
+	heldMap map[[16]byte]*heldStream
+	misses  map[[16]byte]bool
+	closed  bool
 }
 
 func newFakeBindSource(keys ...[]byte) *fakeBindSource {
 	return &fakeBindSource{
 		keyList: keys,
-		held:    make(chan heldRequest, heldGETCap+1),
+		// Roomy: a test may hold and release far more than the cap over its
+		// course, and the report goes out under the mutex.
+		held:    make(chan *heldStream, 4*heldGETCap),
 		entries: make(map[[16]byte]*connEntry),
-		heldMap: make(map[[16]byte]heldRequest),
+		heldMap: make(map[[16]byte]*heldStream),
+		misses:  make(map[[16]byte]bool),
 	}
 }
 
@@ -66,24 +66,43 @@ func (s *fakeBindSource) entry(id [16]byte) *connEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lookups++
+	if s.misses[id] {
+		delete(s.misses, id)
+		return nil
+	}
 	return s.entries[id]
 }
 
-func (s *fakeBindSource) holdGet(id [16]byte, keyIdx int, token BindToken, w streamWriter) bool {
-	h := heldRequest{id: id, keyIdx: keyIdx, token: token, w: w}
+func (s *fakeBindSource) holdGet(id [16]byte, keyIdx int, token BindToken) (*heldStream, *connEntry, holdRefusal) {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, nil, holdClosed
+	}
+	if e := s.entries[id]; e != nil {
+		return nil, e, holdConnLive
+	}
 	if len(s.heldMap) >= heldGETCap {
-		s.mu.Unlock()
-		return false
+		return nil, nil, holdCap
 	}
-	if _, ok := s.heldMap[id]; ok {
-		s.mu.Unlock()
-		return false
+	if old := s.heldMap[id]; old != nil {
+		close(old.bound)
 	}
-	s.heldMap[id] = h
-	s.mu.Unlock()
-	s.held <- h
-	return true
+	hs := &heldStream{keyIdx: keyIdx, token: token, bound: make(chan *connEntry, 1)}
+	s.heldMap[id] = hs
+	s.held <- hs
+	return hs, nil, holdOK
+}
+
+func (s *fakeBindSource) unhold(id [16]byte, token BindToken) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	hs := s.heldMap[id]
+	if hs == nil || hs.token != token {
+		return
+	}
+	delete(s.heldMap, id)
+	close(hs.bound)
 }
 
 func (s *fakeBindSource) add(e *connEntry, id [16]byte) {
@@ -92,11 +111,53 @@ func (s *fakeBindSource) add(e *connEntry, id [16]byte) {
 	s.mu.Unlock()
 }
 
-func (s *fakeBindSource) heldFor(id [16]byte) (heldRequest, bool) {
+// missOnce makes the next lookup of id miss its conn, like a SYN landing
+// between the handler's lookup and its hold.
+func (s *fakeBindSource) missOnce(id [16]byte) {
+	s.mu.Lock()
+	s.misses[id] = true
+	s.mu.Unlock()
+}
+
+// synArrives is openSynOn's handoff: the hold of id, if any, is consumed
+// and handed e when the hold's queue is e's, or ended otherwise. It reports
+// whether a hold was consumed.
+func (s *fakeBindSource) synArrives(id [16]byte, e *connEntry) bool {
+	s.mu.Lock()
+	hs := s.heldMap[id]
+	delete(s.heldMap, id)
+	s.mu.Unlock()
+	if hs == nil {
+		return false
+	}
+	if hs.keyIdx != e.keyIdx {
+		close(hs.bound)
+		return true
+	}
+	hs.bound <- e
+	return true
+}
+
+// drop forgets the conn like l.drop, without ending its downlink: the
+// handler must end that itself.
+func (s *fakeBindSource) drop(id [16]byte) {
+	s.mu.Lock()
+	delete(s.entries, id)
+	s.mu.Unlock()
+}
+
+// close shuts the source like a closed listener: no hold from now on.
+func (s *fakeBindSource) close() {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+}
+
+func (s *fakeBindSource) heldFor(id [16]byte) (*heldStream, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	h, ok := s.heldMap[id]
-	return h, ok
+	hs, ok := s.heldMap[id]
+	return hs, ok
 }
 
 func (s *fakeBindSource) lookupCount() int {
@@ -111,14 +172,14 @@ func (s *fakeBindSource) heldCount() int {
 	return len(s.heldMap)
 }
 
-func (s *fakeBindSource) waitHeld(t *testing.T) heldRequest {
+func (s *fakeBindSource) waitHeld(t *testing.T) *heldStream {
 	t.Helper()
 	select {
-	case h := <-s.held:
-		return h
+	case hs := <-s.held:
+		return hs
 	case <-time.After(5 * time.Second):
 		t.Fatal("no GET was held")
-		return heldRequest{}
+		return nil
 	}
 }
 
@@ -224,8 +285,9 @@ func sendFrames(t *testing.T, d *downlink, frames ...*Frame) {
 // TestHTTPBindOK is the SYN-first flow: the conn exists when its GET
 // comes, the head goes out at once, the downlink binds, the held SYN-ACK
 // goes out first and then every frame as it is written. The host is not
-// looked at. The client's disconnect ends the handler, which closes the
-// downlink — a close, not a death.
+// looked at. The client's disconnect ends the handler, which kills the
+// downlink as the client's going — the conn tears down on it, and the
+// death carries the cause.
 func TestHTTPBindOK(t *testing.T) {
 	s := newHTTPTestServer(t, &Config{}, btKeys...)
 	id := httpID(1)
@@ -263,11 +325,11 @@ func TestHTTPBindOK(t *testing.T) {
 			t.Fatalf("frame %d: off %d payload %q, want off %d payload %q", i, f.Off, f.Payload, 5*i, want)
 		}
 	}
-	// The client goes away: the handler returns and closes the downlink.
+	// The client goes away: the handler returns and the downlink dies with
+	// it, of the client's going.
 	resp.Body.Close()
-	dlWaitClosed(t, d)
-	if dead.count() != 0 {
-		t.Fatalf("%d downlink death(s) on a client disconnect, want a close", dead.count())
+	if err := dead.wait(t); !errors.Is(err, ErrClientGone) || dead.count() != 1 {
+		t.Fatalf("%d downlink death(s) on a client disconnect, last %v; want one of ErrClientGone", dead.count(), err)
 	}
 	if _, held := s.src.heldFor(id); held {
 		t.Fatal("a GET for a known conn was held")
@@ -276,8 +338,8 @@ func TestHTTPBindOK(t *testing.T) {
 
 // TestHTTPGetFirst is the GET-first flow: the GET arrives before its SYN
 // and is held — 200 and headers at once, body open — until the listener
-// brings the conn up and binds the registered writer; then the held
-// SYN-ACK and the later frames reach the client.
+// hands the held GET the conn and the handler binds its own writer; then
+// the held SYN-ACK and the later frames reach the client.
 func TestHTTPGetFirst(t *testing.T) {
 	s := newHTTPTestServer(t, &Config{}, btKeys...)
 	id := httpID(2)
@@ -287,19 +349,18 @@ func TestHTTPGetFirst(t *testing.T) {
 	}
 	resp := s.get(t, s.url(tok))
 	assertStreamHead(t, resp)
-	held := s.src.waitHeld(t)
-	if held.id != id || held.keyIdx != 0 || held.token != tok {
-		t.Fatalf("held %+v, want conn %x key 0 with the GET's token", held, id[:4])
+	hs := s.src.waitHeld(t)
+	if hs.keyIdx != 0 || hs.token != tok {
+		t.Fatalf("held %+v, want queue 0 with the GET's token", hs)
 	}
 	// The SYN comes: the listener opens the conn with the held token and
-	// binds the held writer.
+	// hands the held GET the entry; the handler binds its writer to it.
 	dead := newDlDeadLog()
 	d := newTestDownlink(t, id, dead.call)
-	s.src.add(&connEntry{keyIdx: 0, token: tok, downlink: d}, id)
+	e := &connEntry{keyIdx: 0, token: tok, downlink: d}
 	sendFrames(t, d, synAckFrame(id))
-	if err := d.bind(held.w); err != nil {
-		t.Fatalf("binding the held writer: %v", err)
-	}
+	s.src.synArrives(id, e)
+	waitUntil(t, "the held stream bound", func() bool { return d.bound() })
 	if f := readFrame(t, resp.Body); !f.SYN {
 		t.Fatalf("first frame %+v, want the SYN-ACK", f)
 	}
@@ -308,17 +369,16 @@ func TestHTTPGetFirst(t *testing.T) {
 		t.Fatalf("payload %q, want the frame sent after the bind", f.Payload)
 	}
 	resp.Body.Close()
-	dlWaitClosed(t, d)
-	if dead.count() != 0 {
-		t.Fatalf("%d downlink death(s), want a close", dead.count())
+	if err := dead.wait(t); !errors.Is(err, ErrClientGone) || dead.count() != 1 {
+		t.Fatalf("%d downlink death(s), last %v; want one of ErrClientGone", dead.count(), err)
 	}
 }
 
 // TestHTTPHeldTimeout404 holds a GET whose SYN never comes: on the fake
 // clock, bindTimeout after its arrival the handler returns — the client
 // sees the 200 head and the end of the body — one warning names the class
-// and the conn, never the token, and a late bind of the held writer
-// writes nothing.
+// and the conn, never the token, and the hold is released with it: a SYN
+// that comes now finds no hold and binds nothing of this GET.
 func TestHTTPHeldTimeout404(t *testing.T) {
 	oldTimeout := bindTimeout
 	bindTimeout = 100 * time.Millisecond
@@ -332,7 +392,7 @@ func TestHTTPHeldTimeout404(t *testing.T) {
 	}
 	resp := s.get(t, s.url(tok))
 	assertStreamHead(t, resp)
-	held := s.src.waitHeld(t)
+	s.src.waitHeld(t)
 	s.clk.Advance(bindTimeout + time.Millisecond)
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -347,10 +407,17 @@ func TestHTTPHeldTimeout404(t *testing.T) {
 	if got := warns.count(tok.String()); got != 0 {
 		t.Fatalf("the token is in %d warning(s)", got)
 	}
-	// The held writer is inert: a SYN that comes now binds nothing that
-	// reaches the client.
-	if n, err := held.w.Write([]byte("late")); !errors.Is(err, ErrClosed) || n != 0 {
-		t.Fatalf("a late write on the released held GET: n=%d err=%v, want 0, ErrClosed", n, err)
+	// The hold went with the GET: a SYN now binds nothing to it, and the
+	// conn's stream stays unbound.
+	if _, held := s.src.heldFor(id); held {
+		t.Fatal("the released GET is still held")
+	}
+	d := newTestDownlink(t, id, func(error) {})
+	if s.src.synArrives(id, &connEntry{keyIdx: 2, token: tok, downlink: d}) {
+		t.Fatal("a hold was consumed after its GET was released")
+	}
+	if d.bound() {
+		t.Fatal("the stream of a conn whose GET was released bound something")
 	}
 }
 
@@ -504,8 +571,8 @@ func TestHTTPHeldCap503(t *testing.T) {
 		resp := s.get(t, s.url(tok))
 		if i < heldGETCap {
 			assertStreamHead(t, resp)
-			if held := s.src.waitHeld(t); held.id != id {
-				t.Fatalf("held conn %x, want %x", held.id[:2], id[:2])
+			if hs := s.src.waitHeld(t); hs.keyIdx != 0 || hs.token != tok {
+				t.Fatalf("held %+v, want the GET of conn %x of queue 0", hs, id[:2])
 			}
 			continue
 		}
@@ -587,8 +654,8 @@ func TestHTTPTrailersAfterToken404(t *testing.T) {
 	// The configured prefix serves the plain token.
 	resp := s.get(t, s.srv.URL+bindPath("/p/", tok))
 	assertStreamHead(t, resp)
-	if held := s.src.waitHeld(t); held.id != id || held.keyIdx != 0 {
-		t.Fatalf("held %+v, want conn %x of queue 0", held, id[:2])
+	if hs := s.src.waitHeld(t); hs.keyIdx != 0 || hs.token != tok {
+		t.Fatalf("held %+v, want the GET of conn %x of queue 0", hs, id[:2])
 	}
 }
 
@@ -682,9 +749,9 @@ func freeTCPPort(t *testing.T) int {
 }
 
 // TestHTTPClientGoneNoLeak disconnects mid-stream and mid-hold: the bound
-// stream's downlink is closed and the held GET's writer goes inert once
-// its handler returns, and with the client's idle connections closed every
-// goroutine of both requests is gone.
+// stream's downlink is closed and the held GET's hold is released — its
+// channel ended — once its handler returns, and with the client's idle
+// connections closed every goroutine of both requests is gone.
 func TestHTTPClientGoneNoLeak(t *testing.T) {
 	s := newHTTPTestServer(t, &Config{}, btKeys...)
 	id := httpID(11)
@@ -706,33 +773,20 @@ func TestHTTPClientGoneNoLeak(t *testing.T) {
 	tok2 := mustToken(t, btKeys[0], id2)
 	heldResp := s.get(t, s.url(tok2))
 	assertStreamHead(t, heldResp)
-	held := s.src.waitHeld(t)
+	hs := s.src.waitHeld(t)
 	heldResp.Body.Close()
-	waitInert(t, held.w)
+	waitUntil(t, "the abandoned hold released", func() bool { _, held := s.src.heldFor(id2); return !held })
+	select {
+	case _, ok := <-hs.bound:
+		if ok {
+			t.Fatal("the released hold's channel still delivers entries")
+		}
+	default:
+		t.Fatal("the released hold's channel is still open")
+	}
 
 	s.srv.Client().CloseIdleConnections()
 	waitGoroutines(t, baseline)
-}
-
-// waitInert waits, for at most 5 s, until w refuses a write with ErrClosed:
-// the handler that owned w has returned. A write that still goes through
-// lands on the connection the client already left.
-func waitInert(t *testing.T, w streamWriter) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		n, err := w.Write([]byte("x"))
-		if errors.Is(err, ErrClosed) {
-			if n != 0 {
-				t.Fatalf("an inert writer wrote %d bytes", n)
-			}
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the handler still writes after the client left: n=%d err=%v", n, err)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
 }
 
 // waitGoroutines waits, for at most 5 s, until no more than baseline
@@ -767,7 +821,7 @@ func TestHTTPCurlTranscript(t *testing.T) {
 	}
 	defer closer.Close()
 
-	dead := newDlDeadLog()
+	deaths := map[string]*dlDeadLog{}
 	streams := map[string][16]byte{}
 	for _, c := range []struct {
 		name string
@@ -775,6 +829,8 @@ func TestHTTPCurlTranscript(t *testing.T) {
 	}{{"h1", 21}, {"h2c", 22}} {
 		id := httpID(c.n)
 		tok := mustToken(t, btKeys[0], id)
+		dead := newDlDeadLog()
+		deaths[c.name] = dead
 		d := newTestDownlink(t, id, dead.call)
 		src.add(&connEntry{keyIdx: 0, token: tok, downlink: d}, id)
 		sendFrames(t, d, synAckFrame(id), hubData(id, 0, "hello from the ymq download stream"))
@@ -803,14 +859,280 @@ func TestHTTPCurlTranscript(t *testing.T) {
 		}
 		fmt.Printf("\n$ curl %s %s\n%s\n(exit %d)\n", strings.Join(c.args, " "), c.url, out, code)
 	}
-	// Each stream carried its held frames, and curl's cut ended it with a
-	// close, not a death.
+	// Each stream carried its held frames, and curl's cut — the client going
+	// away — ended it with one death of that cause, not a write error.
 	for name, id := range streams {
 		dlWaitClosed(t, src.entry(id).downlink)
-		if dead.count() != 0 {
-			t.Errorf("%d downlink death(s) over the %s stream, want closes: %v", dead.count(), name, dead.last())
+		dead := deaths[name]
+		if err := dead.wait(t); !errors.Is(err, ErrClientGone) || dead.count() != 1 {
+			t.Errorf("%d downlink death(s) over the %s stream, last %v; want one of ErrClientGone", dead.count(), name, err)
 		}
 	}
+
+}
+
+// TestHTTPHeldGetReleasedOnCancel abandons a GET-first dial before its SYN
+// — the client cancels the request — heldGETCap+1 times over: each
+// abandoned hold is released with its handler, so the cap never fills, and
+// a fresh GET-first dial is held and answered 200, never 503.
+func TestHTTPHeldGetReleasedOnCancel(t *testing.T) {
+	s := newHTTPTestServer(t, &Config{}, btKeys...)
+	for i := 0; i <= heldGETCap; i++ {
+		id := httpID(byte(0x80 + i))
+		tok := mustToken(t, btKeys[0], id)
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url(tok), nil)
+		if err != nil {
+			t.Fatalf("request %d: %v", i, err)
+		}
+		resp, err := s.srv.Client().Do(req)
+		if err != nil {
+			t.Fatalf("GET %d: %v", i, err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			cancel()
+			resp.Body.Close()
+			t.Fatalf("abandoned dial %d: status %d, want 200", i, resp.StatusCode)
+		}
+		s.src.waitHeld(t)
+		cancel() // the dial is abandoned before its SYN
+		waitUntil(t, "the abandoned hold released", func() bool { _, held := s.src.heldFor(id); return !held })
+		resp.Body.Close()
+		if got := s.src.heldCount(); got != 0 {
+			t.Fatalf("%d GET(s) held after abandoned dial %d, want none", got, i)
+		}
+	}
+	// A fresh GET-first dial finds room: held and answered 200, not 503.
+	fresh := httpID(0x7F)
+	tok := mustToken(t, btKeys[0], fresh)
+	resp := s.get(t, s.url(tok))
+	assertStreamHead(t, resp)
+	if hs := s.src.waitHeld(t); hs.keyIdx != 0 || hs.token != tok {
+		t.Fatalf("held %+v, want the GET of conn %x of queue 0 with its token", hs, fresh[:2])
+	}
+	if got := s.src.heldCount(); got != 1 {
+		t.Fatalf("%d GET(s) held after the fresh dial, want 1", got)
+	}
+
+	// The cancel and the SYN in the same instant: the SYN consumed the hold —
+	// the entry is on its way — and awaitEntry, released with the context
+	// gone, hands the entry back for the caller to end that conn's stream
+	// rather than lose it. Both select cases are ready here and both end the
+	// same way.
+	race := httpID(0x7D)
+	rtok := mustToken(t, btKeys[0], race)
+	hub := newHTTPHub(s.src, &Config{}, context.Background())
+	hs, _, refused := s.src.holdGet(race, 0, rtok)
+	if refused != holdOK {
+		t.Fatalf("holdGet refused a GET with room: %v", refused)
+	}
+	d := newTestDownlink(t, race, func(error) {})
+	e := &connEntry{keyIdx: 0, token: rtok, downlink: d}
+	s.src.synArrives(race, e)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	if got := hub.awaitEntry(req, race, hs, bindTimeout, time.Now()); got != e {
+		t.Fatalf("awaitEntry after a cancel handed back %v, want the entry the SYN consumed the hold for", got)
+	}
+	if _, held := s.src.heldFor(race); held {
+		t.Fatal("the hold the SYN consumed is still held after the cancel")
+	}
+}
+
+// TestHTTPNoGoroutineLeakOnDroppedEntry is the wave-4 leak: a GET-first
+// dial's stream is bound, the server conn's grace ends and the registry
+// drops its entry while the client is still there, and then the client goes
+// away. The handler holds the entry from the hold's handoff, so it serves
+// on after the drop and its exit ends the downlink — a death of the
+// client's going — and the downlink's goroutines end with the handler: the
+// goroutine count is back at the baseline once the handler returned, with
+// no registry entry left to close anything.
+func TestHTTPNoGoroutineLeakOnDroppedEntry(t *testing.T) {
+	s := newHTTPTestServer(t, &Config{}, btKeys...)
+	id := httpID(13)
+	tok := mustToken(t, btKeys[0], id)
+	baseline := runtime.NumGoroutine()
+	resp := s.get(t, s.url(tok))
+	assertStreamHead(t, resp)
+	s.src.waitHeld(t)
+
+	// The SYN comes: the conn's downlink holds the SYN-ACK, and the hold
+	// hands the handler the entry, which binds its stream to it.
+	dead := newDlDeadLog()
+	d := newTestDownlink(t, id, dead.call)
+	e := &connEntry{keyIdx: 0, token: tok, downlink: d}
+	sendFrames(t, d, synAckFrame(id))
+	s.src.synArrives(id, e)
+	waitUntil(t, "the held stream bound", func() bool { return d.bound() })
+	if f := readFrame(t, resp.Body); !f.SYN || f.ConnID != id {
+		t.Fatalf("first frame %+v, want the held SYN-ACK of the conn", f)
+	}
+
+	// The conn ends and the registry forgets it while the client is still
+	// there: the handler keeps the stream open on the entry it holds.
+	s.src.drop(id)
+	dlAssertOpen(t, d, "with the client still connected")
+	sendFrames(t, d, hubData(id, 0, "after the drop"))
+	if f := readFrame(t, resp.Body); string(f.Payload) != "after the drop" {
+		t.Fatalf("payload %q after the registry dropped the conn, want the frame served on", f.Payload)
+	}
+
+	// The client goes away: the handler returns and the downlink dies with
+	// it, and no goroutine of the downlink outlives the handler.
+	resp.Body.Close()
+	if err := dead.wait(t); !errors.Is(err, ErrClientGone) || dead.count() != 1 {
+		t.Fatalf("%d downlink death(s), last %v; want one of ErrClientGone", dead.count(), err)
+	}
+	waitGoroutines(t, baseline)
+}
+
+// TestHTTPHoldGetReasons maps every refusal of a GET that found no conn to
+// its own status and warning. The hold hands back a conn that came up
+// between the handler's lookup and the hold, and the GET is refused with
+// the classes of a GET that found it — 404 for a key of another queue than
+// the conn's and for a token that is not the conn's own, 403 for the conn's
+// own GET again — while a full hold and a closed listener are 503, with a
+// warning each. No warning carries the token.
+func TestHTTPHoldGetReasons(t *testing.T) {
+	warns := recordWarnings(t)
+	s := newHTTPTestServer(t, &Config{}, btKeys...)
+
+	// Another queue's key, in the race: 404, the wrong-queue class.
+	id := httpID(31)
+	tok := mustToken(t, btKeys[1], id)
+	d := newTestDownlink(t, id, func(error) {})
+	s.src.add(&connEntry{keyIdx: 0, downlink: d}, id)
+	s.src.missOnce(id)
+	resp := s.get(t, s.url(tok))
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound || d.bound() {
+		t.Fatalf("a cross-queue GET in the race: status %d bound %v, want 404 and no bind", resp.StatusCode, d.bound())
+	}
+	if got := warns.count("signed by the key of queue 1, the conn is on queue 0"); got != 1 {
+		t.Fatalf("%d wrong-queue warning(s), want 1", got)
+	}
+	if got := s.src.heldCount(); got != 0 {
+		t.Fatalf("%d GET(s) held for a refused GET, want none", got)
+	}
+
+	// Not the conn's own token, in the race: 404.
+	id2 := httpID(32)
+	recorded, other := mustToken(t, btKeys[0], id2), mustToken(t, btKeys[0], id2)
+	d2 := newTestDownlink(t, id2, func(error) {})
+	s.src.add(&connEntry{keyIdx: 0, token: recorded, downlink: d2}, id2)
+	s.src.missOnce(id2)
+	resp2 := s.get(t, s.url(other))
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusNotFound || d2.bound() {
+		t.Fatalf("another token of the same key in the race: status %d bound %v, want 404 and no bind", resp2.StatusCode, d2.bound())
+	}
+	if got := warns.count("with a token that is not the conn's own"); got != 1 {
+		t.Fatalf("%d not-own warning(s), want 1", got)
+	}
+
+	// The conn's own GET again, in the race: 403, the duplicate class.
+	if err := d2.bind(newDlWriter()); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	s.src.missOnce(id2)
+	resp3 := s.get(t, s.url(recorded))
+	resp3.Body.Close()
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("the conn's own GET again in the race: status %d, want 403", resp3.StatusCode)
+	}
+	if got := warns.count("duplicate download stream GET for conn " + connIDTag(id2)); got != 1 {
+		t.Fatalf("%d duplicate warning(s), want 1", got)
+	}
+
+	// The cap: 503, the cap's warning.
+	for i := 0; i < heldGETCap; i++ {
+		if _, _, refused := s.src.holdGet(httpID(byte(0x40+i)), 0, BindToken{}); refused != holdOK {
+			t.Fatalf("holdGet refused GET %d with room: %v", i, refused)
+		}
+	}
+	over := s.get(t, s.url(mustToken(t, btKeys[0], httpID(0x3F))))
+	over.Body.Close()
+	if over.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("a GET over the cap: status %d, want 503", over.StatusCode)
+	}
+	if got := warns.count("GETs are held already"); got != 1 {
+		t.Fatalf("%d cap warning(s), want 1", got)
+	}
+	if got := s.src.heldCount(); got != heldGETCap {
+		t.Fatalf("%d GET(s) held, want %d", got, heldGETCap)
+	}
+
+	// A closed listener: 503, its own warning, before the cap is consulted.
+	s.src.close()
+	closed := s.get(t, s.url(mustToken(t, btKeys[0], httpID(0x3E))))
+	closed.Body.Close()
+	if closed.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("a GET on a closed listener: status %d, want 503", closed.StatusCode)
+	}
+	if got := warns.count("the listener is closed"); got != 1 {
+		t.Fatalf("%d closed warning(s), want 1", got)
+	}
+	if got := warns.count("GETs are held already"); got != 1 {
+		t.Fatalf("%d cap warning(s) after the closed one, want still 1", got)
+	}
+	for _, tok := range []BindToken{tok, other, recorded} {
+		if got := warns.count(tok.String()); got != 0 {
+			t.Fatalf("a token is in %d warning(s)", got)
+		}
+	}
+}
+
+// TestHTTPClientGoneTearsDownConn binds a real server conn's stream through
+// the loopback download stream listener, with the downlink's clock frozen so
+// no keepalive can end the stream, and then the client disconnects: the
+// handler kills the downlink as the client's going, and the conn tears down
+// with it at once — no timer is involved — instead of living to its next
+// failed send or its 300 s idle timeout. The teardown is logged with the
+// cause, and the conn's reader gets errReset.
+func TestHTTPClientGoneTearsDownConn(t *testing.T) {
+	warns := recordWarnings(t)
+	rig := serveHybridLoopback(t, btKeys[0])
+	a := testID(0x9A)
+	tok := mustToken(t, btKeys[0], a)
+	sendFrame(t, rig.queue.FakeQueue, hybridQueueURL(0), clientSyn(a, ""))
+	ca := waitConn(t, rig.serverConns).(*Conn)
+	e := rig.listener.entry(a)
+	dlSetClock(e.downlink, newFakeClock()) // frozen: only the handler can end this stream
+	resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d%s", rig.dest.Port.Value(), bindPath(DefaultPath, tok)))
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	t.Cleanup(func() { resp.Body.Close() })
+	assertStreamHead(t, resp)
+	if f := readFrame(t, resp.Body); !f.SYN || f.ConnID != a {
+		t.Fatalf("first frame %+v, want the held SYN-ACK of the conn", f)
+	}
+	if !e.downlink.bound() {
+		t.Fatal("the stream is not bound after a verified GET")
+	}
+	dlAssertOpen(t, e.downlink, "with the client connected")
+	if ca.isTorn() {
+		t.Fatal("the conn is torn down while its client is connected")
+	}
+
+	// The client goes away: the handler dies the downlink, and the conn
+	// tears down with it.
+	resp.Body.Close()
+	waitUntil(t, "the server conn torn down by the client's going", func() bool { return ca.isTorn() })
+	dlWaitClosed(t, e.downlink)
+	// The teardown's warning names the cause; it is logged right after the
+	// torn flag, so it is waited for like the bind line.
+	waitUntil(t, "the teardown warning of the conn", func() bool {
+		return warns.count("conn "+connIDTag(a)+" is torn down") == 1
+	})
+	if got := warns.count("the client's download stream ended"); got == 0 {
+		t.Fatal("the teardown does not name the client's going as its cause")
+	}
+	readReset(t, ca, 2*time.Second)
 }
 
 // curlRun runs curl with a deadline and returns its stdout with the body's

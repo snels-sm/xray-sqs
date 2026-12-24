@@ -11,7 +11,7 @@ package ymq
 
 import (
 	"context"
-	goerrors "errors"
+	"crypto/hmac"
 	"io"
 	"net"
 	"sort"
@@ -61,14 +61,20 @@ type preSynBuffer struct {
 	timer  *time.Timer
 }
 
-// heldGET is a download stream GET that arrived before the SYN of its conn:
-// the handler's stream writer, held for openSynOn to bind to the conn's
-// downlink, with the queue the token was verified against and the token
-// itself, which becomes the conn's so that no other GET can take it.
-type heldGET struct {
+// heldStream is a download stream GET that arrived before the SYN of its
+// conn: the listener's hold of it, and the waiting handler's handle on
+// that hold. openSynOn hands the handler the conn's entry on bound — under
+// l.mu, so the entry is there before the hold leaves l.held — and the
+// handler binds its own writer to the conn's downlink: it never polls the
+// registry, so it holds the entry even after drop removed it, and ends the
+// downlink when it returns. A hold that ends without a bind — a SYN of
+// another queue consumed it, a later GET of the same conn took it, the
+// handler released it, Close dropped it — closes bound instead. The token
+// becomes the conn's, so no other GET can take it.
+type heldStream struct {
 	keyIdx int
 	token  BindToken
-	w      streamWriter
+	bound  chan *connEntry
 }
 
 // Listener is the server side of the transport. Its pollers route the up
@@ -107,8 +113,9 @@ type Listener struct {
 	// openOn, so one mutex decides who owns an id.
 	pending map[[16]byte]*preSynBuffer
 	// held holds the hybrid server's download stream GETs that arrived
-	// before the SYN of their conn, for openSynOn to bind; see holdGet.
-	held map[[16]byte]heldGET
+	// before the SYN of their conn, for openSynOn to hand the conn to; see
+	// holdGet.
+	held map[[16]byte]*heldStream
 	// unbound holds the ids of the hybrid conns admitted by a SYN before
 	// any GET, until their stream is seen bound; it bounds what SYNs nobody
 	// binds cost the listener, see unboundCap.
@@ -202,7 +209,7 @@ func newListener(logCtx context.Context, cfg *Config, client QueueClient, queues
 		addr:    addr,
 		conns:   make(map[[16]byte]*connEntry),
 		pending: make(map[[16]byte]*preSynBuffer),
-		held:    make(map[[16]byte]heldGET),
+		held:    make(map[[16]byte]*heldStream),
 		unbound: make(map[[16]byte]struct{}),
 	}
 }
@@ -249,15 +256,15 @@ func (l *Listener) openSyn(f *Frame) bool {
 // server conn on queue i, under the unboundCap admission of the hybrid
 // server. The listener mutex covers the conn table, the pending map and the
 // held GETs, so the receive loops and the HTTP handlers agree on who owns an
-// id; the SYN-ACK send, the bind, the enqueue and the handler call run
-// after the mutex is released, they are safe on their own.
+// id; the SYN-ACK send, the enqueue and the handler call run after the mutex
+// is released, they are safe on their own.
 //
 // In the pair the SYN-ACK goes to the down queue. In the hybrid server the
 // conn answers through a downlink — the download stream the client GETs,
 // bound by a token signed with the queue's key — which holds the SYN-ACK
-// until the GET binds it; a GET the listener holds for this conn is bound
-// now, and its token becomes the conn's, so no other GET of the queue can
-// take it.
+// until the GET binds it; a GET the listener holds for this conn is handed
+// the conn under the mutex, and its token becomes the conn's, so no other
+// GET of the queue can take it.
 func (l *Listener) openSynOn(f *Frame, i int) bool {
 	hybrid := l.cfg.HybridServer()
 	var prune [][16]byte
@@ -295,8 +302,12 @@ func (l *Listener) openSynOn(f *Frame, i int) bool {
 	if hasHeld {
 		// The SYN consumes the hold whatever its queue: a GET signed with
 		// another queue's key binds nothing, and nothing else would claim it.
+		// Its handler learns that on the closed channel and returns.
 		delete(l.held, f.ConnID)
 		hasHeld = held.keyIdx == i
+		if !hasHeld {
+			close(held.bound)
+		}
 	}
 	if hybrid && !hasHeld && len(l.unbound) >= unboundCap {
 		l.mu.Unlock()
@@ -328,6 +339,9 @@ func (l *Listener) openSynOn(f *Frame, i int) bool {
 		// A conn with this id is already tracked: the second SYN of a
 		// batch raced ahead of the register, the poller routes to the
 		// live sink once it is in.
+		if hasHeld {
+			close(held.bound)
+		}
 		l.mu.Unlock()
 		if down != nil {
 			down.close()
@@ -340,18 +354,19 @@ func (l *Listener) openSynOn(f *Frame, i int) bool {
 	if hybrid && !hasHeld {
 		l.unbound[f.ConnID] = struct{}{}
 	}
+	if hasHeld {
+		// The held GET's handler binds the stream itself; the entry is its
+		// own reference to the conn from here on, whatever the registry does.
+		held.bound <- e
+	}
 	l.mu.Unlock()
 
 	synAck := &Frame{SYN: true, Dir: DirServerToClient, ConnID: f.ConnID, Off: 0}
 	if hybrid {
 		// The SYN-ACK is the downlink's first held frame: it goes out when
-		// the GET binds the stream, and so does a stream held for this conn
-		// already — its handler is waiting on the bind.
+		// the GET binds the stream, or straight away when the bind won.
 		if err := down.Send(l.ctx, []*Frame{synAck}); err != nil {
 			errors.LogWarningInner(l.logCtx, err, "ymq: failed to send the SYN-ACK of conn ", conn.tag())
-		}
-		if hasHeld {
-			l.bindHeld(e, held.w)
 		}
 	} else if body, err := Encode(synAck); err != nil {
 		errors.LogWarningInner(l.logCtx, err, "ymq: failed to encode SYN-ACK for conn ", conn.tag())
@@ -386,10 +401,10 @@ func (l *Listener) openSynOn(f *Frame, i int) bool {
 }
 
 // scanUnbound reports the ids of the unbound set whose stream is bound now,
-// or whose conn is gone, for the caller to prune under l.mu. bound takes the
-// downlink's mutex, which a stream write holds for as long as the client
-// reads, so the scan runs outside l.mu: a stalled stream delays the SYN
-// being admitted, and never the listener's other work.
+// or whose conn is gone, for the caller to prune under l.mu. bound takes
+// no lock — a stream write holds the downlink's mutex for as long as the
+// client reads — so one stalled stream delays nothing here, let alone the
+// SYN being admitted on any queue.
 func (l *Listener) scanUnbound() [][16]byte {
 	l.mu.Lock()
 	ids := make([][16]byte, 0, len(l.unbound))
@@ -408,25 +423,11 @@ func (l *Listener) scanUnbound() [][16]byte {
 	return bound
 }
 
-// bindHeld binds a held download stream to the conn's downlink and says so
-// in the log: the GET's handler waits for it. A bind that fails tears the
-// conn down through the downlink; the warning names the cause.
-func (l *Listener) bindHeld(e *connEntry, w streamWriter) {
-	if err := e.downlink.bind(w); err != nil {
-		if goerrors.Is(err, ErrAlreadyBound) {
-			return
-		}
-		errors.LogWarningInner(l.logCtx, err, "ymq: conn ", e.conn.tag(), ": a held download stream did not bind")
-		return
-	}
-	errors.LogInfo(l.logCtx, "ymq: conn ", e.conn.tag(), " bound on queue ", e.keyIdx)
-}
-
 // downlinkDied is the onDead hook of a hybrid conn's downlink: the stream
 // died for good — no bind within bindTimeout, the hold overflowed, a write
-// failed — so the conn tears down rather than keep receiving for a client
-// that reads nothing. The entry stays until the conn's grace ends: a GET
-// for it finds a dead downlink and binds nothing.
+// failed, the client went away — so the conn tears down rather than keep
+// receiving for a client that reads nothing. The entry stays until the
+// conn's grace ends: a GET for it finds a dead downlink and binds nothing.
 func (l *Listener) downlinkDied(id [16]byte, cause error) {
 	l.mu.Lock()
 	e := l.conns[id]
@@ -499,7 +500,13 @@ func (l *Listener) expirePreSyn(id [16]byte) {
 		" pre-SYN frame(s) of conn ", connIDTag(id), ": no SYN within ", grace)
 }
 
-// drop forgets a conn whose grace period ended.
+// drop forgets a conn whose grace period ended, and ends with it a download
+// stream no handler holds: one whose GET never came, or was released, would
+// otherwise wait out its bind timeout past the conn. A bound stream is its
+// handler's to end — the handler holds the entry and returns when the
+// client goes away — and ends by the client's going, not by the server's
+// grace: a clean close stays clean on the client, which sees the stream
+// end only once its own conn is done.
 func (l *Listener) drop(id [16]byte) {
 	l.mu.Lock()
 	e, ok := l.conns[id]
@@ -508,6 +515,9 @@ func (l *Listener) drop(id [16]byte) {
 	l.mu.Unlock()
 	if ok {
 		l.pollers[e.keyIdx].unregister(id)
+		if e.downlink != nil && !e.downlink.bound() {
+			e.downlink.close()
+		}
 	}
 }
 
@@ -528,35 +538,46 @@ func (l *Listener) entry(id [16]byte) *connEntry {
 	return l.conns[id]
 }
 
-// holdGet keeps the download stream of a GET that arrived before the SYN
-// of its conn, for openSynOn to bind, under heldGETCap. A SYN that landed
-// between the handler's lookup and this hold left the conn up already: the
-// stream binds to it now, on its own goroutine — the handler lets no frame
-// through before this returns — and the GET's token becomes the conn's. A
-// closed listener holds nothing.
-func (l *Listener) holdGet(id [16]byte, keyIdx int, token BindToken, w streamWriter) bool {
+// holdGet keeps the download stream of a GET that arrived before the SYN of
+// its conn, for openSynOn to hand it the conn, under heldGETCap. A SYN that
+// landed between the handler's lookup and this hold left the conn up
+// already: the entry comes back for the handler to admit the GET against,
+// like against a conn it found. A second GET for a conn still waiting takes
+// the hold and ends the first one's wait. A closed listener holds nothing.
+func (l *Listener) holdGet(id [16]byte, keyIdx int, token BindToken) (*heldStream, *connEntry, holdRefusal) {
 	l.mu.Lock()
+	defer l.mu.Unlock()
 	if l.closed {
-		l.mu.Unlock()
-		return false
+		return nil, nil, holdClosed
 	}
 	if e := l.conns[id]; e != nil {
-		if e.keyIdx != keyIdx || e.token != (BindToken{}) {
-			l.mu.Unlock()
-			return false
-		}
-		e.token = token
-		l.mu.Unlock()
-		go l.bindHeld(e, w)
-		return true
+		return nil, e, holdConnLive
 	}
 	if len(l.held) >= heldGETCap {
-		l.mu.Unlock()
-		return false
+		return nil, nil, holdCap
 	}
-	l.held[id] = heldGET{keyIdx: keyIdx, token: token, w: w}
-	l.mu.Unlock()
-	return true
+	if old := l.held[id]; old != nil {
+		close(old.bound)
+	}
+	hs := &heldStream{keyIdx: keyIdx, token: token, bound: make(chan *connEntry, 1)}
+	l.held[id] = hs
+	return hs, nil, holdOK
+}
+
+// unhold releases the hold of id when it is still this GET's, by token: its
+// handler returned before any bind — the client went away, or the hold
+// timed out — and the slot is free for the next GET. A hold the SYN
+// consumed is gone already, and one a later GET took is not this handler's
+// to end.
+func (l *Listener) unhold(id [16]byte, token BindToken) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	hs := l.held[id]
+	if hs == nil || !hmac.Equal(hs.token.Tag[:], token.Tag[:]) {
+		return
+	}
+	delete(l.held, id)
+	close(hs.bound)
 }
 
 // hybridSink is the frameSink of one hybrid server conn. It feeds the conn
@@ -610,7 +631,10 @@ func (l *Listener) Close() error {
 		entries = append(entries, e)
 	}
 	l.conns = make(map[[16]byte]*connEntry)
-	l.held = make(map[[16]byte]heldGET)
+	for _, hs := range l.held {
+		close(hs.bound)
+	}
+	l.held = make(map[[16]byte]*heldStream)
 	l.unbound = make(map[[16]byte]struct{})
 	heldFrames := 0
 	for id, buf := range l.pending {

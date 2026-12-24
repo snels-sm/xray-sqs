@@ -7,8 +7,11 @@
 // 200 with the anti-buffering headers at once — before any frame — and bound
 // to the conn's downlink: the frames held before bind go out first, then
 // every frame as it is written, until the client goes away or the downlink
-// closes. A GET that arrives before its SYN is held for the hub to bind when
-// the SYN comes, for at most bindTimeout. Nothing binds twice.
+// closes. A GET that arrives before its SYN is held, and when the SYN comes
+// the listener hands the waiting handler its conn, which binds the stream
+// itself; without a SYN for bindTimeout the GET is released. Nothing binds
+// twice, and every handler exit ends the stream it owned: the client going
+// away is the conn's death, not a linger.
 package ymq
 
 import (
@@ -136,14 +139,34 @@ type bindSource interface {
 	// first verified GET of its queue and binds nothing after it.
 	entry(id [16]byte) *connEntry
 	// holdGet registers a verified GET that arrived before the SYN of id,
-	// for the listener to bind to the conn's downlink when the SYN comes:
-	// keyIdx and token are the GET's, w its stream. It returns false when
-	// heldGETCap GETs are held already and nothing was held. The held
-	// writer is the handler's and goes inert when the handler returns — the
-	// bindTimeout passed, or the client went away — so a late bind of it
-	// fails on its first write and that conn is torn down.
-	holdGet(id [16]byte, keyIdx int, token BindToken, w streamWriter) bool
+	// for the listener to hand it the conn when the SYN comes: keyIdx and
+	// token are the GET's. It returns the hold, whose bound channel receives
+	// the conn's entry at the SYN, or says why nothing was held: holdClosed
+	// or holdCap, or holdConnLive with the entry itself, when the SYN landed
+	// between the handler's lookup and this hold — the handler admits the
+	// GET against it like against a conn it found. The token becomes the
+	// conn's, so no other GET can take it.
+	holdGet(id [16]byte, keyIdx int, token BindToken) (hs *heldStream, live *connEntry, refused holdRefusal)
+	// unhold releases the hold of id when it is still this GET's, by token:
+	// the handler returns before any bind — the client went away, or the
+	// hold timed out — so the slot is free for the next GET. A hold the SYN
+	// consumed is nobody's to release.
+	unhold(id [16]byte, token BindToken)
 }
+
+// holdRefusal is why holdGet held nothing; holdOK is when it held.
+type holdRefusal int
+
+const (
+	holdOK holdRefusal = iota
+	// holdClosed: the listener is closed and holds nothing.
+	holdClosed
+	// holdCap: heldGETCap GETs are held already.
+	holdCap
+	// holdConnLive: the SYN landed between the handler's lookup and the
+	// hold; the conn's entry comes back for the GET to be admitted against.
+	holdConnLive
+)
 
 // httpHub is the Handler of one listener's download streams.
 type httpHub struct {
@@ -179,7 +202,10 @@ func newHTTPHub(src bindSource, cfg *Config, ctx context.Context) *httpHub {
 // GET for a conn whose stream is bound already is a 403. Otherwise the
 // response is 200 with the stream headers at once, and the conn's downlink
 // binds to it: now, when the conn exists; when its SYN comes, through the
-// listener's hold, which has room for heldGETCap GETs — the rest are 503.
+// listener's hold, which hands the waiting handler its conn — the handler
+// holds the conn from then on, however the registry changes, and ends its
+// downlink when it returns. The hold has room for heldGETCap GETs and
+// nothing on a closed listener; the rest are 503.
 func (h *httpHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -205,41 +231,76 @@ func (h *httpHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	id := token.ConnID
 	e := h.src.entry(id)
-	if e != nil {
-		if e.keyIdx != idx {
-			errors.LogWarning(h.logCtx, protocolName, ": refused a download stream GET for conn ", connIDTag(id),
-				": its token is signed by the key of queue ", idx, ", the conn is on queue ", e.keyIdx)
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		if !ownsToken(e, token) {
-			errors.LogWarning(h.logCtx, protocolName, ": refused a download stream GET for conn ", connIDTag(id), " with a token that is not the conn's own")
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		if e.downlink.bound() {
-			errors.LogWarning(h.logCtx, protocolName, ": refused a duplicate download stream GET for conn ", connIDTag(id))
-			w.WriteHeader(http.StatusForbidden)
-			return
-		}
+	if e != nil && !h.admitKnown(w, id, idx, e, token) {
+		return
 	}
 	// The hold is bounded from the GET's arrival, before the listener is
 	// asked to hold it.
 	hold, since := bindTimeout, h.now()
-	wrap := newWriterWrapper(w)
-	if e == nil && !h.src.holdGet(id, idx, token, wrap) {
-		wrap.done()
-		errors.LogWarning(h.logCtx, protocolName, ": refused a download stream GET before its SYN for conn ", connIDTag(id),
-			": ", heldGETCap, " GETs are held already")
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+	var hs *heldStream
+	if e == nil {
+		var live *connEntry
+		var refused holdRefusal
+		hs, live, refused = h.src.holdGet(id, idx, token)
+		switch refused {
+		case holdConnLive:
+			// The SYN landed between the lookup and the hold: the conn is up,
+			// and the GET is admitted against it like one that found it.
+			if e = live; !h.admitKnown(w, id, idx, e, token) {
+				return
+			}
+		case holdOK:
+		default:
+			h.refuseHold(w, id, refused)
+			return
+		}
 	}
-	// The head goes out before any frame: a CDN must see the stream's
-	// headers first, and a held GET bound by the listener in the meantime
-	// waits for it on the writer's gate.
+	// The head goes out before any frame — a CDN must see the stream's
+	// headers first — and the downlink binds only after it, so no frame
+	// goes out ahead of them.
+	wrap := newWriterWrapper(w)
 	writeStreamHead(w)
 	wrap.release()
-	h.serveStream(r, id, e, wrap, hold, since)
+	h.serveStream(r, id, e, hs, wrap, hold, since)
+}
+
+// admitKnown checks a verified GET against the live entry of its conn and
+// refuses it, with one warning naming its class and never the token, when
+// the GET's key is that of another queue than the conn's (404), when the
+// conn's GET named another token (404), or when the conn's stream is bound
+// already (403). The same classes decide a GET the hold handed back.
+func (h *httpHub) admitKnown(w http.ResponseWriter, id [16]byte, idx int, e *connEntry, token BindToken) bool {
+	if e.keyIdx != idx {
+		errors.LogWarning(h.logCtx, protocolName, ": refused a download stream GET for conn ", connIDTag(id),
+			": its token is signed by the key of queue ", idx, ", the conn is on queue ", e.keyIdx)
+		w.WriteHeader(http.StatusNotFound)
+		return false
+	}
+	if !ownsToken(e, token) {
+		errors.LogWarning(h.logCtx, protocolName, ": refused a download stream GET for conn ", connIDTag(id), " with a token that is not the conn's own")
+		w.WriteHeader(http.StatusNotFound)
+		return false
+	}
+	if e.downlink.bound() {
+		errors.LogWarning(h.logCtx, protocolName, ": refused a duplicate download stream GET for conn ", connIDTag(id))
+		w.WriteHeader(http.StatusForbidden)
+		return false
+	}
+	return true
+}
+
+// refuseHold answers a GET the listener would not hold with 503 and one
+// warning naming why, never the token: the listener is closed, or
+// heldGETCap GETs are held already.
+func (h *httpHub) refuseHold(w http.ResponseWriter, id [16]byte, refused holdRefusal) {
+	switch refused {
+	case holdClosed:
+		errors.LogWarning(h.logCtx, protocolName, ": refused a download stream GET before its SYN for conn ", connIDTag(id), ": the listener is closed")
+	case holdCap:
+		errors.LogWarning(h.logCtx, protocolName, ": refused a download stream GET before its SYN for conn ", connIDTag(id),
+			": ", heldGETCap, " GETs are held already")
+	}
+	w.WriteHeader(http.StatusServiceUnavailable)
 }
 
 // ownsToken reports whether a verified GET's token is the conn's own: an
@@ -265,18 +326,30 @@ func writeStreamHead(w http.ResponseWriter) {
 }
 
 // serveStream keeps the response open for as long as the stream lives and
-// closes the downlink when the handler returns, so that no frame is ever
-// written to the ResponseWriter after it. A GET whose conn exists binds the
-// downlink now — a bind that fails closes the body with the head already
-// sent — and a held GET waits for the listener to bring its entry up and
-// bind the registered writer, for at most hold from the GET's arrival.
-func (h *httpHub) serveStream(r *http.Request, id [16]byte, e *connEntry, wrap *writerWrapper, hold time.Duration, since time.Time) {
+// ends the downlink when the handler returns, so that no frame is ever
+// written to the ResponseWriter after it and no goroutine of the downlink
+// outlives the conn. A GET whose conn exists binds the downlink now — a
+// bind that fails closes the body with the head already sent — and a held
+// GET waits for the listener to hand it the conn, for at most hold from
+// the GET's arrival, and binds it the same way. Once bound, the stream
+// ends when the downlink dies or the client goes away, and the client
+// going away kills the downlink — and with it the conn, which can deliver
+// nothing more — instead of leaving it to its next failed send.
+func (h *httpHub) serveStream(r *http.Request, id [16]byte, e *connEntry, hs *heldStream, wrap *writerWrapper, hold time.Duration, since time.Time) {
 	defer wrap.done()
-	if e == nil {
-		if e = h.awaitEntry(r, id, hold, since); e == nil {
+	if hs != nil {
+		if e = h.awaitEntry(r, id, hs, hold, since); e == nil {
 			return
 		}
-	} else if err := e.downlink.bind(wrap); err != nil {
+		if r.Context().Err() != nil {
+			// The client went away as its conn came up: nothing can reach it
+			// any more, so the conn's stream ends now rather than at the
+			// conn's next write.
+			e.downlink.die(ErrClientGone)
+			return
+		}
+	}
+	if err := e.downlink.bind(wrap); err != nil {
 		if goerrors.Is(err, ErrAlreadyBound) {
 			// Another GET bound the stream between the check and the bind.
 			errors.LogWarning(h.logCtx, protocolName, ": refused a duplicate download stream GET for conn ", connIDTag(id))
@@ -284,39 +357,67 @@ func (h *httpHub) serveStream(r *http.Request, id [16]byte, e *connEntry, wrap *
 			errors.LogWarningInner(h.logCtx, err, protocolName, ": conn ", connIDTag(id), ": the download stream did not bind")
 		}
 		return
-	} else {
-		errors.LogInfo(h.logCtx, protocolName, ": conn ", connIDTag(id), " bound on queue ", e.keyIdx)
 	}
+	errors.LogInfo(h.logCtx, protocolName, ": conn ", connIDTag(id), " bound on queue ", e.keyIdx)
 	select {
 	case <-r.Context().Done():
+		// The client's stream ended: the conn can deliver nothing more, so
+		// it tears down now through the downlink's death instead of living
+		// to its next failed send or its idle timeout.
+		e.downlink.die(ErrClientGone)
 	case <-e.downlink.closed():
+		e.downlink.close()
 	}
-	e.downlink.close()
 }
 
-// awaitEntry waits for the SYN of a held GET's conn to bring its entry up,
-// looking at half the hold's interval like the downlink's own timers, on
-// the hub's clock counted from the GET's arrival. It returns nil when the
-// GET has been held for hold without a SYN — the listener's 404, which the
-// client sees as the end of the body — or the entry that came up, also
-// when the client went away on the way, so the caller closes that conn's
-// stream.
-func (h *httpHub) awaitEntry(r *http.Request, id [16]byte, hold time.Duration, since time.Time) *connEntry {
+// awaitEntry waits for the SYN of a held GET's conn: the listener hands the
+// conn's entry over on hs.bound, or ends the hold without a bind by closing
+// it — a SYN of another queue consumed the hold, a later GET of the same
+// conn took it, the listener closed. The hold lasts bindTimeout from the
+// GET's arrival on the hub's clock, checked at half the hold's interval
+// like the downlink's own timers. It returns nil when nothing is left to
+// serve — the hold ended, or timed out with no SYN, or the client went
+// away before one — and the entry otherwise, also when the client went
+// away or the hold expired in the instant a SYN consumed it, so the
+// caller ends that conn's stream. The slot is released on every exit but
+// a handoff.
+func (h *httpHub) awaitEntry(r *http.Request, id [16]byte, hs *heldStream, hold time.Duration, since time.Time) *connEntry {
 	t := time.NewTicker(max(hold/2, minTimerTick))
 	defer t.Stop()
 	for {
 		select {
-		case <-r.Context().Done():
-			return h.src.entry(id)
-		case <-t.C:
-		}
-		if e := h.src.entry(id); e != nil {
+		case e, ok := <-hs.bound:
+			if !ok {
+				return nil
+			}
 			return e
-		}
-		if h.now().Sub(since) >= hold {
+		case <-r.Context().Done():
+			h.src.unhold(id, hs.token)
+			return handoff(hs)
+		case <-t.C:
+			if h.now().Sub(since) < hold {
+				continue
+			}
+			h.src.unhold(id, hs.token)
+			if e := handoff(hs); e != nil {
+				// The SYN made it before the hold ran out, after all.
+				return e
+			}
 			errors.LogWarning(h.logCtx, protocolName, ": released a download stream GET held for ", hold, " without a SYN for conn ", connIDTag(id))
 			return nil
 		}
+	}
+}
+
+// handoff drains the entry a SYN handed a hold it consumed in the same
+// instant the handler released it; nil when the hold was still the
+// handler's own, since unhold then closed the channel.
+func handoff(hs *heldStream) *connEntry {
+	select {
+	case e := <-hs.bound:
+		return e
+	default:
+		return nil
 	}
 }
 

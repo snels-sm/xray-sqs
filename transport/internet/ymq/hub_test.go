@@ -441,22 +441,32 @@ func TestServeGetFirstBindsHeld(t *testing.T) {
 }
 
 // TestServeDuplicateSynResendsSynAck holds a GET before the SYN, so the
-// conn's stream is bound at its SYN, and sends the SYN again: the live conn
-// answers with the SYN-ACK again through the downlink — the hybrid dialer
-// resends its SYN until the SYN-ACK reaches it over the stream — and the
-// repeated SYN's payload is ordinary input, as in the pair; no second conn
-// opens.
+// SYN hands the held GET's handler the conn, and binds the handler's stream
+// to it; then it sends the SYN again: the live conn answers with the
+// SYN-ACK again through the downlink — the hybrid dialer resends its SYN
+// until the SYN-ACK reaches it over the stream — and the repeated SYN's
+// payload is ordinary input, as in the pair; no second conn opens.
 func TestServeDuplicateSynResendsSynAck(t *testing.T) {
-	logs := recordInfo(t)
 	cfg := hybridServerConfig(btKeys[0])
 	fake, _, l, serverConns := serveHybridFor(t, cfg)
 	a := testID(0x52)
-	w := newDlWriter()
-	if !l.holdGet(a, 0, mustToken(t, btKeys[0], a), w) {
-		t.Fatal("holdGet refused a GET with room")
+	hs, _, refused := l.holdGet(a, 0, mustToken(t, btKeys[0], a))
+	if refused != holdOK {
+		t.Fatalf("holdGet refused a GET with room: %v", refused)
 	}
 	sendFrame(t, fake, hybridQueueURL(0), clientSyn(a, ""))
 	waitConn(t, serverConns)
+	// The SYN hands the held GET its conn; the handler binds the stream.
+	var e *connEntry
+	select {
+	case e = <-hs.bound:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the SYN did not hand the held GET its conn")
+	}
+	w := newDlWriter()
+	if err := e.downlink.bind(w); err != nil {
+		t.Fatalf("binding the held stream: %v", err)
+	}
 	waitUntil(t, "the SYN-ACK on the held stream", func() bool {
 		writes, _ := w.snapshot()
 		return len(writes) >= 1
@@ -485,7 +495,7 @@ func TestServeDuplicateSynResendsSynAck(t *testing.T) {
 		t.Fatalf("the repeated SYN opened a second conn: %v", c)
 	default:
 	}
-	waitBindLine(t, logs, a)
+	// The bind line itself is the handler's to log: see TestServeGetFirstBindsHeld.
 }
 
 // TestServeUnboundCap sends one SYN over the cap with no GET behind any:
@@ -525,6 +535,90 @@ func TestServeUnboundCap(t *testing.T) {
 		got := snapshotCounts(l)
 		return got.conns == unboundCap+1 && got.unbound == unboundCap
 	})
+}
+
+// TestServeUnboundScanLockFree binds the stream of a conn the unbound set
+// still lists and stalls a write on it: the downlink's mutex stays held by
+// the write for as long as the client reads. A SYN on another queue scans
+// the unbound set before its admission and must not wait on that mutex:
+// the SYN is admitted while the write is still stalled, and the stalled
+// stream carries its frame once the client reads. Under -race.
+func TestServeUnboundScanLockFree(t *testing.T) {
+	cfg := hybridServerConfig(btKeys[0], btKeys[1])
+	fake, _, l, serverConns := serveHybridFor(t, cfg)
+	a := testID(0x90)
+	sendFrame(t, fake, hybridQueueURL(0), clientSyn(a, ""))
+	ca := waitConn(t, serverConns).(*Conn)
+	waitUntil(t, "the SYN claimed", func() bool { return len(fake.Bodies(hybridQueueURL(0))) == 0 })
+	e := l.entry(a)
+	w := newDlWriter()
+	if err := e.downlink.bind(w); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	release := w.blockWrites()
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	if _, err := ca.Write([]byte("stalled")); err != nil {
+		t.Fatalf("server conn write: %v", err)
+	}
+	// The write is inside the downlink now, holding its mutex until released.
+	dlWaitEntered(t, w)
+
+	// A SYN on the other queue scans the unbound set, sees A bound, and is
+	// admitted at once: the scan never waits for A's write.
+	b := testID(0x91)
+	sendFrame(t, fake, hybridQueueURL(1), clientSyn(b, ""))
+	cb := waitConn(t, serverConns).(*Conn)
+	if cb.id != b {
+		t.Fatalf("the SYN on queue 1 opened conn %x, want %x", cb.id[:4], b[:4])
+	}
+	if got := snapshotCounts(l); got.conns != 2 || got.unbound != 1 {
+		t.Fatalf("%d conn(s) and %d unbound after the scan, want 2 conns with A pruned and B alone unbound", got.conns, got.unbound)
+	}
+	if eb := l.entry(b); eb.keyIdx != 1 {
+		t.Fatalf("conn %x opened on queue %d, want queue 1", b[:4], eb.keyIdx)
+	}
+	unblock()
+	waitUntil(t, "the stalled frame written after the release", func() bool {
+		writes, _ := w.snapshot()
+		return len(writes) >= 2
+	})
+	frames := decodeWrites(t, w)
+	if string(frames[1].Payload) != "stalled" {
+		t.Fatalf("the stalled stream carried %+v, want the data frame", frames[1])
+	}
+}
+
+// TestServeDropEndsDownlink ends the grace of two conns, one whose stream
+// was never bound and one bound: drop ends the unbound downlink with its
+// registry entry — no handler holds it, so nobody else would — and leaves
+// the bound one to its handler: a bound stream ends by the client's going,
+// never by the server's grace, so a clean close stays clean on the client.
+func TestServeDropEndsDownlink(t *testing.T) {
+	cfg := hybridServerConfig(btKeys[0])
+	fake, _, l, serverConns := serveHybridFor(t, cfg)
+	a, b := testID(0xA0), testID(0xA1)
+	for _, id := range [][16]byte{a, b} {
+		sendFrame(t, fake, hybridQueueURL(0), clientSyn(id, ""))
+	}
+	waitServerConns(t, serverConns, 2)
+	ea, eb := l.entry(a), l.entry(b)
+	if err := eb.downlink.bind(newDlWriter()); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	dlAssertOpen(t, ea.downlink, "before the drop")
+	dlAssertOpen(t, eb.downlink, "before the drop")
+	l.drop(a)
+	l.drop(b)
+	dlWaitClosed(t, ea.downlink)
+	dlAssertOpen(t, eb.downlink, "after the drop: a bound stream is its handler's to end")
+	if l.entry(a) != nil || l.entry(b) != nil {
+		t.Fatal("a dropped conn is still in the registry")
+	}
+	if got := snapshotCounts(l); got.conns != 0 || got.unbound != 0 {
+		t.Fatalf("%d conn(s) and %d unbound after the drops, want none", got.conns, got.unbound)
+	}
 }
 
 // TestServeHybridCloseDuringSyn races Close against a burst of SYNs on
@@ -568,7 +662,7 @@ func TestServeHybridCloseDuringSyn(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := range unboundCap {
-			l.holdGet(testID(byte(0xC0+i/2)), i%2, BindToken{}, newDlWriter())
+			l.holdGet(testID(byte(0xC0+i/2)), i%2, BindToken{})
 		}
 	}()
 	go func() {
@@ -602,24 +696,78 @@ func TestServeHybridCloseDuringSyn(t *testing.T) {
 }
 
 // TestServeHeldGetCap holds heldGETCap GETs ahead of their SYNs; the next
-// one is refused, and a closed listener holds nothing.
+// one is refused with holdCap, a hold its handler releases frees room and
+// only its own — a wrong token releases nothing, and a hold the SYN took
+// is nobody's to release — a SYN of another queue ends the hold it
+// consumes, Close ends the wait of every hold left, and a closed listener
+// holds nothing.
 func TestServeHeldGetCap(t *testing.T) {
-	cfg := hybridServerConfig(btKeys[0])
-	_, _, l, _ := serveHybridFor(t, cfg)
+	cfg := hybridServerConfig(btKeys[0], btKeys[1])
+	fake, _, l, serverConns := serveHybridFor(t, cfg)
 	for i := 0; i < heldGETCap; i++ {
-		if !l.holdGet(testID(byte(0x10+i)), 0, BindToken{}, newDlWriter()) {
-			t.Fatalf("holdGet refused GET %d with room", i)
+		if _, _, refused := l.holdGet(testID(byte(0x10+i)), 0, BindToken{}); refused != holdOK {
+			t.Fatalf("holdGet refused GET %d with room: %v", i, refused)
 		}
 	}
-	if l.holdGet(testID(0x7F), 0, BindToken{}, newDlWriter()) {
-		t.Fatal("a GET over the cap was held")
+	if _, _, refused := l.holdGet(testID(0x7F), 0, BindToken{}); refused != holdCap {
+		t.Fatalf("a GET over the cap was refused with %v, want holdCap", refused)
 	}
 	if got := snapshotCounts(l).held; got != heldGETCap {
 		t.Fatalf("%d GET(s) held, want %d", got, heldGETCap)
 	}
+
+	// unhold releases a hold only by its own token.
+	tok := mustToken(t, btKeys[0], testID(0x10))
+	l.unhold(testID(0x10), tok) // the hold of 0x10 is BindToken{}'s, not tok's
+	if got := snapshotCounts(l).held; got != heldGETCap {
+		t.Fatalf("a wrong token released a hold: %d held, want %d", got, heldGETCap)
+	}
+	l.unhold(testID(0x10), BindToken{})
+	if got := snapshotCounts(l).held; got != heldGETCap-1 {
+		t.Fatalf("%d held after the release, want %d", got, heldGETCap-1)
+	}
+	// The freed slot is taken again, and a hold consumed by a SYN of another
+	// queue ends for its handler instead of lingering.
+	id, tok := testID(0x7E), mustToken(t, btKeys[0], testID(0x7E))
+	hs, _, refused := l.holdGet(id, 0, tok) // queue 0's key, room for one
+	if refused != holdOK {
+		t.Fatalf("holdGet refused a GET with room after a release: %v", refused)
+	}
+	sendFrame(t, fake, hybridQueueURL(1), clientSyn(id, ""))
+	waitConn(t, serverConns)
+	select {
+	case e, ok := <-hs.bound:
+		if ok {
+			t.Fatalf("a SYN of another queue handed the held GET conn %x", e.conn.id[:4])
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the SYN of another queue did not end the hold it consumed")
+	}
+	if got := snapshotCounts(l).held; got != heldGETCap-1 {
+		t.Fatalf("%d held after the consumed hold, want %d", got, heldGETCap-1)
+	}
+	l.unhold(id, tok) // gone with the SYN: nothing to release, nothing closed twice
+	if got := snapshotCounts(l).held; got != heldGETCap-1 {
+		t.Fatalf("%d held after unholding a consumed hold, want %d", got, heldGETCap-1)
+	}
+
+	// Close ends the wait of every held GET: its channel closes, and the
+	// listener holds nothing from now on.
+	kept, _, refused := l.holdGet(testID(0x7C), 0, BindToken{})
+	if refused != holdOK {
+		t.Fatalf("holdGet refused a GET with room: %v", refused)
+	}
 	l.Close()
-	if l.holdGet(testID(0x7E), 0, BindToken{}, newDlWriter()) {
-		t.Fatal("a closed listener held a GET")
+	select {
+	case _, ok := <-kept.bound:
+		if ok {
+			t.Fatal("Close handed a held GET a conn instead of ending its wait")
+		}
+	default:
+		t.Fatal("Close left a held GET's channel open")
+	}
+	if _, _, refused := l.holdGet(testID(0x7D), 0, BindToken{}); refused != holdClosed {
+		t.Fatalf("a closed listener refused a GET with %v, want holdClosed", refused)
 	}
 }
 

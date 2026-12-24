@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	xerrors "github.com/xtls/xray-core/common/errors"
@@ -71,44 +72,74 @@ func (c *failStampClient) gap(at int) time.Duration {
 	return c.stamps[at+1].Sub(c.stamps[at])
 }
 
+// restingClient lets the first rest receives through and parks every later
+// one on the poller's context, like a service holding its long poll, so the
+// loop under test comes to rest after its curve instead of spinning on the
+// instant fake — a spin never lets a synctest bubble's clock run.
+type restingClient struct {
+	QueueClient
+	seen atomic.Int64
+	rest int64
+}
+
+func (c *restingClient) ReceiveMessage(ctx context.Context, queueURL string, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout int32) ([]Message, error) {
+	if c.seen.Add(1) > c.rest {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.QueueClient.ReceiveMessage(ctx, queueURL, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout)
+}
+
 // TestPollerBackoffCap drives a loop through consecutive receive errors
 // while another loop's poll is in flight — the regime of the full curve —
 // and asserts the backoff sleeps double into the configured cap and never
 // exceed it: the queue is the transport link, so the shipped backoff
-// ceiling must stay low and must really be the ceiling.
+// ceiling must stay low and must really be the ceiling. The loops run on
+// the synctest clock, so every sleep is exact and the gaps are the curve
+// itself — not a real-time measurement a loaded runner could stretch.
 func TestPollerBackoffCap(t *testing.T) {
 	if pollerBackoffMax > 10*time.Second {
 		t.Fatalf("pollerBackoffMax is %v, the shipped cap must stay <= 10s", pollerBackoffMax)
 	}
-	fake := NewFakeQueue()
-	// Loop 0 parks in its first long poll for the whole test; loop 1 is
-	// the loop under test, so every stamp is one of its calls.
-	cc := &failStampClient{QueueClient: fake, failN: 6}
-	gate := newGatedClient(cc)
-	p := newTestPollerLoops(gate, "fake://cap", DirServerToClient, 2)
-	p.backoffBase = 20 * time.Millisecond
-	p.backoffMax = 60 * time.Millisecond
-	t.Cleanup(p.release)
-	go p.loop(0)
-	waitUntil(t, "loop 0 to park in its long poll", func() bool { return gate.entered.Load() })
-	go p.loop(1)
-
-	waitUntil(t, "12 receive attempts", func() bool { return cc.count() >= 12 })
-
-	// Attempts 0..5 fail; the interval to the next call is the backoff
-	// sleep: 20ms doubling into the 60ms cap, never past it.
-	for i, want := range []time.Duration{20, 40, 60, 60, 60, 60} {
-		g := cc.gap(i)
-		if g > p.backoffMax+50*time.Millisecond {
-			t.Fatalf("backoff sleep %d lasted %v, cap is %v", i, g, p.backoffMax)
+	synctest.Test(t, func(t *testing.T) {
+		fake := NewFakeQueue()
+		// Loop 0 parks in its first long poll for the whole test; loop 1 is
+		// the loop under test, so every stamp is one of its calls. Its
+		// receives past the curve — six failures and a success — park like
+		// a held long poll, and the loop rests there.
+		cc := &failStampClient{QueueClient: fake, failN: 6}
+		rest := &restingClient{QueueClient: cc, rest: 7}
+		gate := newGatedClient(rest)
+		p := newTestPollerLoops(gate, "fake://cap", DirServerToClient, 2)
+		p.backoffBase = 20 * time.Millisecond
+		p.backoffMax = 60 * time.Millisecond
+		t.Cleanup(p.release)
+		go p.loop(0)
+		synctest.Wait()
+		if !gate.entered.Load() {
+			t.Fatal("loop 0 did not park in its long poll")
 		}
-		if g < want/2 {
-			t.Fatalf("backoff sleep %d lasted %v, the doubling curve did not engage (want >= %v)", i, g, want/2)
+		go p.loop(1)
+		// The curve takes 20+40+60+60+60 ms of the clock; well past it the
+		// loop rests on the parked receive.
+		time.Sleep(p.backoffMax * 10)
+		synctest.Wait()
+
+		if got := cc.count(); got != 7 {
+			t.Fatalf("%d receive attempts before the loop rested, want the 6 failures and 1 success", got)
 		}
-	}
-	if got := p.backoffCount(); got != 0 {
-		t.Fatalf("the error streak is %d after successes, want 0", got)
-	}
+		// Attempts 0..5 fail; the interval to the next call is the backoff
+		// sleep: 20ms doubling into the 60ms cap, never past it.
+		for i, want := range []time.Duration{20, 40, 60, 60, 60, 60} {
+			want *= time.Millisecond
+			if g := cc.gap(i); g != want {
+				t.Errorf("backoff sleep %d lasted %v, want %v: the doubling curve into the cap of %v", i, g, want, p.backoffMax)
+			}
+		}
+		if got := p.backoffCount(); got != 0 {
+			t.Fatalf("the error streak is %d after successes, want 0", got)
+		}
+	})
 }
 
 // gatedClient holds its first receive on a gate, standing in for the service

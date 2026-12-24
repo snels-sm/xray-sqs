@@ -755,10 +755,10 @@ func TestListenerClose(t *testing.T) {
 		}
 		l := hybrid.(*Listener)
 		a, b := testID(0x70), testID(0x71)
-		// A's GET is held before its SYN, so its stream is bound at the
-		// SYN; B's never comes.
-		if !l.holdGet(a, 0, mustToken(t, btKeys[0], a), newDlWriter()) {
-			t.Fatal("holdGet refused a GET with room")
+		// A's GET is held before its SYN, so the SYN hands its handler the
+		// conn; B's never comes.
+		if _, _, refused := l.holdGet(a, 0, mustToken(t, btKeys[0], a)); refused != holdOK {
+			t.Fatalf("holdGet refused a GET with room: %v", refused)
 		}
 		sendFrame(t, fake, hybridQueueURL(0), clientSyn(a, ""))
 		sendFrame(t, fake, hybridQueueURL(1), clientSyn(b, ""))
