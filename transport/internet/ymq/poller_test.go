@@ -563,6 +563,9 @@ func TestPollerKeepsReceivingOverCap(t *testing.T) {
 		if len(rsts) != 1 {
 			t.Fatalf("%d RST frame(s) on the wire, want exactly 1", len(rsts))
 		}
+		// teardown releases the reader (errReset) before it clears the
+		// reorder buffer under recvMu; Pending hits 0 strictly after.
+		waitUntil(t, "the reorder buffer cleared by the reset", func() bool { return conn.Stats().Pending == 0 })
 		if st := conn.Stats(); st.Pending != 0 {
 			t.Fatalf("pending after the reset: %d, want 0", st.Pending)
 		}
