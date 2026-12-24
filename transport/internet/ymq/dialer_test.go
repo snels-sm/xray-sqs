@@ -1200,7 +1200,8 @@ func TestServePreSynGraceExpires(t *testing.T) {
 func TestServePreSynBoundKeepsHeldDropsNew(t *testing.T) {
 	fake := NewFakeQueue()
 	swapSeams(t, fake)
-	cfg := transportConfig() // ReorderCapBytes 65536
+	cfg := transportConfig()
+	cfg.SendConcurrency = 1 // floor ReorderCapFor = 10*4096 < the explicit 64 KiB cap
 	serverConns := make(chan stat.Connection, 4)
 	listener, err := Serve(context.Background(), net.LocalHostIP, 443, streamSettingsOf(cfg), captureConns(serverConns))
 	if err != nil {

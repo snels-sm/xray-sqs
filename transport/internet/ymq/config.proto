@@ -34,11 +34,13 @@ message Config {
   // Concurrent queue-send goroutines per connection; default 4.
   int32 send_concurrency = 9;
 
-  // Reorder buffer cap in bytes before the poller pauses; default 2097152.
+  // Reorder buffer hard cap in bytes: a hole that keeps pending bytes over
+  // the cap resets the connection (RST) instead of growing the buffer
+  // without bound; default 8388608.
   int32 reorder_cap_bytes = 10;
 
   // Gap timer in milliseconds before an unrecovered hole tears the stream
-  // down; default 10000.
+  // down; default 30000.
   int32 gap_timeout_ms = 11;
 
   // Idle timeout in seconds without traffic before teardown; default 300.
@@ -52,4 +54,43 @@ message Config {
 
   // Requested queue message retention in seconds; default 86400.
   int64 retention_secs = 15;
+
+  // Hybrid server: one up queue per client, polled by the listener, each
+  // bound to its clients by its own HMAC key. Non-empty selects the
+  // hybrid-server form, which requires an empty up and down. No default.
+  repeated UpQueue up_queues = 16;
+
+  // Hybrid client: HMAC key authenticating the bind token of the download
+  // stream; must equal the hmac_key of the server's up_queues entry for this
+  // client's up queue. No default; required in the hybrid-client form.
+  string hmac_key = 17;
+
+  // Hybrid client: URL path prefix of the download stream on the vnext host;
+  // "" means "/ymq/".
+  string path = 18;
+
+  // Hybrid client: retransmit timer for unacknowledged uplink frames in
+  // milliseconds, 500..4000; default 2000.
+  int32 ack_timeout_ms = 19;
+
+  // Concurrent long polls kept in flight per queue, 1..10; default 2.
+  int32 pollers = 20;
+
+  // Hybrid client: unacknowledged uplink bytes allowed in flight before the
+  // sender blocks; default 4194304.
+  int32 ack_window_bytes = 21;
+
+  // Idle interval in seconds between PING frames on the download stream; no
+  // frame for three intervals tears the stream down; default 20.
+  int32 stream_keepalive_secs = 22;
+}
+
+// One up queue of a hybrid server, with the key its clients bind with.
+message UpQueue {
+  // Queue reference, same rules as Config.up. No default; required.
+  string queue = 1;
+
+  // HMAC-SHA256 key, at least 16 bytes, that authenticates the bind token of
+  // this queue's clients on the download stream. No default; required.
+  string hmac_key = 2;
 }

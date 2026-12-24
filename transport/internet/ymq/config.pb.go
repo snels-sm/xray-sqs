@@ -44,10 +44,12 @@ type Config struct {
 	FlushIntervalMs int32 `protobuf:"varint,8,opt,name=flush_interval_ms,json=flushIntervalMs,proto3" json:"flush_interval_ms,omitempty"`
 	// Concurrent queue-send goroutines per connection; default 4.
 	SendConcurrency int32 `protobuf:"varint,9,opt,name=send_concurrency,json=sendConcurrency,proto3" json:"send_concurrency,omitempty"`
-	// Reorder buffer cap in bytes before the poller pauses; default 2097152.
+	// Reorder buffer hard cap in bytes: a hole that keeps pending bytes over
+	// the cap resets the connection (RST) instead of growing the buffer
+	// without bound; default 8388608.
 	ReorderCapBytes int32 `protobuf:"varint,10,opt,name=reorder_cap_bytes,json=reorderCapBytes,proto3" json:"reorder_cap_bytes,omitempty"`
 	// Gap timer in milliseconds before an unrecovered hole tears the stream
-	// down; default 10000.
+	// down; default 30000.
 	GapTimeoutMs int32 `protobuf:"varint,11,opt,name=gap_timeout_ms,json=gapTimeoutMs,proto3" json:"gap_timeout_ms,omitempty"`
 	// Idle timeout in seconds without traffic before teardown; default 300.
 	IdleTimeoutSecs int32 `protobuf:"varint,12,opt,name=idle_timeout_secs,json=idleTimeoutSecs,proto3" json:"idle_timeout_secs,omitempty"`
@@ -57,8 +59,30 @@ type Config struct {
 	Provision string `protobuf:"bytes,14,opt,name=provision,proto3" json:"provision,omitempty"`
 	// Requested queue message retention in seconds; default 86400.
 	RetentionSecs int64 `protobuf:"varint,15,opt,name=retention_secs,json=retentionSecs,proto3" json:"retention_secs,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Hybrid server: one up queue per client, polled by the listener, each
+	// bound to its clients by its own HMAC key. Non-empty selects the
+	// hybrid-server form, which requires an empty up and down. No default.
+	UpQueues []*UpQueue `protobuf:"bytes,16,rep,name=up_queues,json=upQueues,proto3" json:"up_queues,omitempty"`
+	// Hybrid client: HMAC key authenticating the bind token of the download
+	// stream; must equal the hmac_key of the server's up_queues entry for this
+	// client's up queue. No default; required in the hybrid-client form.
+	HmacKey string `protobuf:"bytes,17,opt,name=hmac_key,json=hmacKey,proto3" json:"hmac_key,omitempty"`
+	// Hybrid client: URL path prefix of the download stream on the vnext host;
+	// "" means "/ymq/".
+	Path string `protobuf:"bytes,18,opt,name=path,proto3" json:"path,omitempty"`
+	// Hybrid client: retransmit timer for unacknowledged uplink frames in
+	// milliseconds, 500..4000; default 2000.
+	AckTimeoutMs int32 `protobuf:"varint,19,opt,name=ack_timeout_ms,json=ackTimeoutMs,proto3" json:"ack_timeout_ms,omitempty"`
+	// Concurrent long polls kept in flight per queue, 1..10; default 2.
+	Pollers int32 `protobuf:"varint,20,opt,name=pollers,proto3" json:"pollers,omitempty"`
+	// Hybrid client: unacknowledged uplink bytes allowed in flight before the
+	// sender blocks; default 4194304.
+	AckWindowBytes int32 `protobuf:"varint,21,opt,name=ack_window_bytes,json=ackWindowBytes,proto3" json:"ack_window_bytes,omitempty"`
+	// Idle interval in seconds between PING frames on the download stream; no
+	// frame for three intervals tears the stream down; default 20.
+	StreamKeepaliveSecs int32 `protobuf:"varint,22,opt,name=stream_keepalive_secs,json=streamKeepaliveSecs,proto3" json:"stream_keepalive_secs,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *Config) Reset() {
@@ -196,11 +220,116 @@ func (x *Config) GetRetentionSecs() int64 {
 	return 0
 }
 
+func (x *Config) GetUpQueues() []*UpQueue {
+	if x != nil {
+		return x.UpQueues
+	}
+	return nil
+}
+
+func (x *Config) GetHmacKey() string {
+	if x != nil {
+		return x.HmacKey
+	}
+	return ""
+}
+
+func (x *Config) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *Config) GetAckTimeoutMs() int32 {
+	if x != nil {
+		return x.AckTimeoutMs
+	}
+	return 0
+}
+
+func (x *Config) GetPollers() int32 {
+	if x != nil {
+		return x.Pollers
+	}
+	return 0
+}
+
+func (x *Config) GetAckWindowBytes() int32 {
+	if x != nil {
+		return x.AckWindowBytes
+	}
+	return 0
+}
+
+func (x *Config) GetStreamKeepaliveSecs() int32 {
+	if x != nil {
+		return x.StreamKeepaliveSecs
+	}
+	return 0
+}
+
+// One up queue of a hybrid server, with the key its clients bind with.
+type UpQueue struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Queue reference, same rules as Config.up. No default; required.
+	Queue string `protobuf:"bytes,1,opt,name=queue,proto3" json:"queue,omitempty"`
+	// HMAC-SHA256 key, at least 16 bytes, that authenticates the bind token of
+	// this queue's clients on the download stream. No default; required.
+	HmacKey       string `protobuf:"bytes,2,opt,name=hmac_key,json=hmacKey,proto3" json:"hmac_key,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *UpQueue) Reset() {
+	*x = UpQueue{}
+	mi := &file_transport_internet_ymq_config_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *UpQueue) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*UpQueue) ProtoMessage() {}
+
+func (x *UpQueue) ProtoReflect() protoreflect.Message {
+	mi := &file_transport_internet_ymq_config_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use UpQueue.ProtoReflect.Descriptor instead.
+func (*UpQueue) Descriptor() ([]byte, []int) {
+	return file_transport_internet_ymq_config_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *UpQueue) GetQueue() string {
+	if x != nil {
+		return x.Queue
+	}
+	return ""
+}
+
+func (x *UpQueue) GetHmacKey() string {
+	if x != nil {
+		return x.HmacKey
+	}
+	return ""
+}
+
 var File_transport_internet_ymq_config_proto protoreflect.FileDescriptor
 
 const file_transport_internet_ymq_config_proto_rawDesc = "" +
 	"\n" +
-	"#transport/internet/ymq/config.proto\x12\x1bxray.transport.internet.ymq\"\xff\x03\n" +
+	"#transport/internet/ymq/config.proto\x12\x1bxray.transport.internet.ymq\"\x8f\x06\n" +
 	"\x06Config\x12\x0e\n" +
 	"\x02up\x18\x01 \x01(\tR\x02up\x12\x12\n" +
 	"\x04down\x18\x02 \x01(\tR\x04down\x12\x1a\n" +
@@ -219,7 +348,17 @@ const file_transport_internet_ymq_config_proto_rawDesc = "" +
 	"\x11idle_timeout_secs\x18\f \x01(\x05R\x0fidleTimeoutSecs\x12 \n" +
 	"\vcompression\x18\r \x01(\tR\vcompression\x12\x1c\n" +
 	"\tprovision\x18\x0e \x01(\tR\tprovision\x12%\n" +
-	"\x0eretention_secs\x18\x0f \x01(\x03R\rretentionSecsB6Z4github.com/xtls/xray-core/transport/internet/ymq;ymqb\x06proto3"
+	"\x0eretention_secs\x18\x0f \x01(\x03R\rretentionSecs\x12A\n" +
+	"\tup_queues\x18\x10 \x03(\v2$.xray.transport.internet.ymq.UpQueueR\bupQueues\x12\x19\n" +
+	"\bhmac_key\x18\x11 \x01(\tR\ahmacKey\x12\x12\n" +
+	"\x04path\x18\x12 \x01(\tR\x04path\x12$\n" +
+	"\x0eack_timeout_ms\x18\x13 \x01(\x05R\fackTimeoutMs\x12\x18\n" +
+	"\apollers\x18\x14 \x01(\x05R\apollers\x12(\n" +
+	"\x10ack_window_bytes\x18\x15 \x01(\x05R\x0eackWindowBytes\x122\n" +
+	"\x15stream_keepalive_secs\x18\x16 \x01(\x05R\x13streamKeepaliveSecs\":\n" +
+	"\aUpQueue\x12\x14\n" +
+	"\x05queue\x18\x01 \x01(\tR\x05queue\x12\x19\n" +
+	"\bhmac_key\x18\x02 \x01(\tR\ahmacKeyB6Z4github.com/xtls/xray-core/transport/internet/ymq;ymqb\x06proto3"
 
 var (
 	file_transport_internet_ymq_config_proto_rawDescOnce sync.Once
@@ -233,16 +372,18 @@ func file_transport_internet_ymq_config_proto_rawDescGZIP() []byte {
 	return file_transport_internet_ymq_config_proto_rawDescData
 }
 
-var file_transport_internet_ymq_config_proto_msgTypes = make([]protoimpl.MessageInfo, 1)
+var file_transport_internet_ymq_config_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
 var file_transport_internet_ymq_config_proto_goTypes = []any{
-	(*Config)(nil), // 0: xray.transport.internet.ymq.Config
+	(*Config)(nil),  // 0: xray.transport.internet.ymq.Config
+	(*UpQueue)(nil), // 1: xray.transport.internet.ymq.UpQueue
 }
 var file_transport_internet_ymq_config_proto_depIdxs = []int32{
-	0, // [0:0] is the sub-list for method output_type
-	0, // [0:0] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	1, // 0: xray.transport.internet.ymq.Config.up_queues:type_name -> xray.transport.internet.ymq.UpQueue
+	1, // [1:1] is the sub-list for method output_type
+	1, // [1:1] is the sub-list for method input_type
+	1, // [1:1] is the sub-list for extension type_name
+	1, // [1:1] is the sub-list for extension extendee
+	0, // [0:1] is the sub-list for field type_name
 }
 
 func init() { file_transport_internet_ymq_config_proto_init() }
@@ -256,7 +397,7 @@ func file_transport_internet_ymq_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_transport_internet_ymq_config_proto_rawDesc), len(file_transport_internet_ymq_config_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   1,
+			NumMessages:   2,
 			NumExtensions: 0,
 			NumServices:   0,
 		},
