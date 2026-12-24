@@ -1,14 +1,20 @@
-// The dialer side of the transport: Dial opens one client stream over the
-// queue pair. It provisions nothing itself — ResolveQueues runs once per
-// Dial and is idempotent — builds or joins the poller of the DOWN queue,
-// registers a sink for a fresh conn id, sends SYN on the UP queue and
-// waits for the server's SYN-ACK, so a routing failure surfaces as an
-// error instead of a half-open stream.
+// The dialer side of the transport. Over the queue pair, Dial opens one
+// client stream: it provisions nothing itself — ResolveQueues runs once per
+// Dial and is idempotent —, builds or joins the poller of the DOWN queue,
+// registers a sink for a fresh conn id, sends SYN on the UP queue and waits
+// for the server's SYN-ACK, so a routing failure surfaces as an error
+// instead of a half-open stream. In the hybrid mode (dialHybrid) the up
+// queue carries the SYN and the client's frames alike, but the server's
+// frames come over the download stream the client GETs from the HTTP
+// listener, bound to the conn by a token signed with the queue's key: the
+// GET and the SYN go out together, and the SYN-ACK that ends the handshake
+// is the stream's first frame.
 package ymq
 
 import (
 	"context"
 	"crypto/rand"
+	"io"
 	"sync"
 	"time"
 
@@ -16,6 +22,7 @@ import (
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/internet/stat"
+	xtls "github.com/xtls/xray-core/transport/internet/tls"
 )
 
 // The seams the tests replace with the in-memory fake queue: everything
@@ -84,12 +91,20 @@ func randomConnID() ([16]byte, error) {
 	return id, nil
 }
 
-// resolveQueuesFor resolves the config's queue pair through the admin
-// seam; the dialer and the listener share it.
+// resolveQueuesFor resolves the config's queues through the admin seam;
+// the dialer and the listener share it. A hybrid client with provision off
+// and its up queue given by URL makes no admin call at all (ResolveQueues
+// returns the URL as is), so no admin client is built for it: its service
+// account may hold nothing beyond the writer role. Every other form builds
+// one, as before.
 func resolveQueuesFor(ctx context.Context, cfg *Config, clientCfg ClientConfig, streamSettings *internet.MemoryStreamConfig) (*ResolvedQueues, error) {
-	admin, err := newAdminClientFn(ctx, clientCfg, streamSettings)
-	if err != nil {
-		return nil, errors.New("ymq: failed to build the queue admin client").Base(err)
+	var admin AdminClient
+	if !(cfg.HybridClient() && cfg.GetProvisionOrDefault() == ProvisionOff && isQueueURL(cfg.Up)) {
+		var err error
+		admin, err = newAdminClientFn(ctx, clientCfg, streamSettings)
+		if err != nil {
+			return nil, errors.New("ymq: failed to build the queue admin client").Base(err)
+		}
 	}
 	queues, err := ResolveQueues(ctx, cfg, admin, resolveLogFn(ctx))
 	if err != nil {
@@ -98,13 +113,19 @@ func resolveQueuesFor(ctx context.Context, cfg *Config, clientCfg ClientConfig, 
 	return queues, nil
 }
 
-// Dial opens one client stream to the server through the queue pair of
-// the stream settings. dest is accepted for the transport dialer signature
-// and otherwise unused: a queue transport has no socket address to dial.
+// Dial opens one client stream to the server through the queues of the
+// stream settings: the queue pair below, or, for a hybrid client config,
+// the up queue with the download stream (dialHybrid). dest is accepted for
+// the transport dialer signature and unused by the pair — a queue transport
+// has no socket address to dial — and names the download stream's listener
+// in the hybrid mode.
 func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
 	cfg, err := streamConfig(streamSettings)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.HybridClient() {
+		return dialHybrid(ctx, cfg, dest, streamSettings)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -227,4 +248,203 @@ func (c *dialConn) Close() error {
 		c.poller.release()
 	})
 	return err
+}
+
+// download is the outcome of the GET of a hybrid dial on dl: the 200 body
+// the stream reader takes over, or the error that names why there is none.
+type download struct {
+	body io.ReadCloser
+	err  error
+}
+
+// dialHybrid opens one client stream of the hybrid mode: the client's frames
+// go to its up queue and the server's come over the download stream the
+// HTTP listener at dest serves, bound to this conn by the token in the GET
+// path. The GET and the SYN go out together — the server holds whichever it
+// sees first for the other — and the SYN goes out again every ack timeout,
+// at most MaxRetransmits times, until the SYN-ACK arrives on the stream: one
+// the server is holding for a late bind is no answer yet. The dial returns
+// once the stream answered 200 and its SYN-ACK came, within synAckTimeout. A
+// stream that answers anything else is an error naming the status, with an
+// RST on the queue for the conn the SYN opened. No poller is built: a hybrid
+// client has no down queue.
+func dialHybrid(ctx context.Context, cfg *Config, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	clientCfg := clientConfigOf(cfg)
+	queues, err := resolveQueuesFor(ctx, cfg, clientCfg, streamSettings)
+	if err != nil {
+		return nil, err
+	}
+	client, err := newQueueClientFn(ctx, clientCfg, streamSettings)
+	if err != nil {
+		return nil, errors.New("ymq: failed to build the queue client").Base(err)
+	}
+	id, err := randomConnID()
+	if err != nil {
+		return nil, err
+	}
+	token, err := newBindToken([]byte(cfg.HmacKey), id)
+	if err != nil {
+		return nil, err
+	}
+	url := streamURL(dest, streamSettings) + bindPath(cfg.GetPathOrDefault(), token)
+
+	// The GET runs on its own context: ending the stream cancels it, and
+	// with it the server's handler. giveUp ends it for good: once it returns
+	// the goroutine behind the GET is gone and a 200 it delivered anyway is
+	// closed, never left for nobody to read.
+	reqCtx, cancelReq := context.WithCancel(ctx)
+	dl := make(chan download, 1)
+	dlDone := make(chan struct{})
+	go func() {
+		defer close(dlDone)
+		resp, err := openDownloadFn(reqCtx, dest, streamSettings, url)
+		var d download
+		if err != nil {
+			d.err = err
+		} else {
+			d.body = resp.Body
+		}
+		select {
+		case dl <- d:
+		case <-reqCtx.Done():
+			if d.body != nil {
+				d.body.Close()
+			}
+		}
+	}()
+	giveUp := func() {
+		cancelReq()
+		<-dlDone
+		select {
+		case d := <-dl:
+			if d.body != nil {
+				d.body.Close()
+			}
+		default:
+		}
+	}
+	if err := sendSYN(ctx, client, queues.Up, id); err != nil {
+		giveUp()
+		return nil, errors.New("ymq: failed to send SYN").Base(err)
+	}
+
+	synSentAt := time.Now()
+	errors.LogInfo(ctx, "ymq: SYN sent for conn ", connIDTag(id), ", waiting for the download stream and its SYN-ACK")
+	ackTimeout := time.Duration(cfg.GetAckTimeoutMsOrDefault()) * time.Millisecond
+	resend := time.NewTicker(ackTimeout)
+	defer resend.Stop()
+	bound := time.NewTimer(synAckTimeout)
+	defer bound.Stop()
+	resends := 0
+	// syn carries the stream's SYN-ACK from the stream reader, once.
+	syn := make(chan struct{}, 1)
+	var conn *Conn
+	var si *streamInput
+	var cause error
+waitForSynAck:
+	for {
+		// nil until the stream is up: a nil channel is never ready.
+		var streamDone <-chan struct{}
+		if si != nil {
+			streamDone = si.done
+		}
+		select {
+		case d := <-dl:
+			if d.err != nil {
+				// The listener refused the token or the stream never opened.
+				// The SYN opened a conn on the server all the same: tell it
+				// to go.
+				sendRST(ctx, client, queues.Up, id)
+				giveUp()
+				return nil, d.err
+			}
+			conn = NewConn(ctx, id, DirClientToServer, cfg, queueSender(client, queues.Up), false, true, ctx)
+			si = newStreamInput(d.body, conn, syn, time.Duration(cfg.GetStreamKeepaliveSecsOrDefault())*time.Second)
+			go si.run(reqCtx)
+		case <-syn:
+			errors.LogInfo(ctx, "ymq: SYN-ACK for conn ", connIDTag(id), " after ", time.Since(synSentAt).Milliseconds(), " ms")
+			return &hybridDialConn{Conn: conn, stream: si, cancelReq: cancelReq}, nil
+		case <-streamDone:
+			// The stream ended before the SYN-ACK. Its reader names why,
+			// unless the server's FIN ended it cleanly: no handshake either.
+			cause = si.err
+			if cause == nil {
+				cause = errors.New("ymq: the download stream ended before the SYN-ACK")
+			}
+			break waitForSynAck
+		case <-resend.C:
+			if resends >= MaxRetransmits {
+				resend.Stop()
+				continue
+			}
+			resends++
+			errors.LogInfo(ctx, "ymq: SYN resent for conn ", connIDTag(id), ", the ", resends, ". of at most ", MaxRetransmits)
+			if err := sendSYN(ctx, client, queues.Up, id); err != nil {
+				// An earlier SYN may still be answered on the stream.
+				errors.LogDebug(ctx, "ymq: a resent SYN did not go out: ", err)
+			}
+		case <-ctx.Done():
+			cause = errors.New("ymq: dial cancelled while waiting for the SYN-ACK").Base(ctx.Err())
+			break waitForSynAck
+		case <-bound.C:
+			cause = errors.New("ymq: no SYN-ACK from server within ", synAckTimeout)
+			break waitForSynAck
+		}
+	}
+	// Give up on the conn: the RST tells the server, the teardown ends
+	// whatever the stream started, and the cancelled request closes the
+	// stream.
+	sendRST(ctx, client, queues.Up, id)
+	if conn != nil {
+		conn.teardown(cause)
+	}
+	giveUp()
+	return nil, cause
+}
+
+// streamURL is the base URL of a hybrid client's download stream: the
+// scheme the stream settings' security calls for — https under their TLS
+// config, http otherwise, which openDownload allows to loopback only — and
+// the host and port of dest, the listener the client is configured with.
+func streamURL(dest net.Destination, streamSettings *internet.MemoryStreamConfig) string {
+	scheme := "http"
+	if xtls.ConfigFromStreamSettings(streamSettings) != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + dest.NetAddr()
+}
+
+// hybridDialConn is the conn a hybrid Dial returns: the stream conn, its
+// download stream reader and the request context of the GET. Close sends the
+// FIN like the pair's and leaves the stream to the conn's grace: the FIN and
+// any tail go out and are retransmitted until the server acknowledges them,
+// and the server's frames keep arriving meanwhile, so its FIN still ends the
+// reader cleanly. Once the conn is done, the download stream ends — the
+// request cancelled and the body closed, which is what makes the server's
+// stream handler return. Close itself does not wait for that.
+type hybridDialConn struct {
+	*Conn
+	stream    *streamInput
+	cancelReq context.CancelFunc
+
+	closeOnce sync.Once
+}
+
+func (c *hybridDialConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() { go c.endStream() })
+	return err
+}
+
+// endStream ends the download stream once the conn is done: cut any earlier
+// and the stream's teardown races the pump's FIN, cut later and nothing is
+// gained, since the grace already covered the acknowledgement of everything
+// sent (see startGrace).
+func (c *hybridDialConn) endStream() {
+	<-c.Done()
+	c.cancelReq()
+	c.stream.closeBody()
 }
