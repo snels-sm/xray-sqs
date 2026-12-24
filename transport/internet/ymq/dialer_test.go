@@ -87,30 +87,24 @@ func registeredPoller(queueURL string) *poller {
 	return nil
 }
 
-// newTestPoller builds a poller outside the registry with fast tunables.
-// The caller configures sinks and hooks first and then starts the loop
-// with `go p.loop(0)`. started is set up front: the test owns the loop
-// launches, so release must wait for them like on a production poller.
+// newTestPoller builds a one-loop poller outside the registry with fast
+// tunables. The caller configures sinks and hooks first and then starts
+// the loop with `go p.loop(0)`. started is set up front: the test owns
+// the loop launches, so release must wait for them like on a production
+// poller. newTestPollerLoops sizes the poller for more loops, which the
+// test launches as `go p.loop(i)`.
 func newTestPoller(client QueueClient, queueURL string, inDir byte) *poller {
-	ctx, cancel := context.WithCancel(context.Background())
-	return &poller{
-		client:         client,
-		queueURL:       queueURL,
-		inDir:          inDir,
-		logCtx:         context.Background(),
-		ctx:            ctx,
-		cancel:         cancel,
-		done:           make(chan struct{}),
-		sinks:          make(map[[16]byte]frameSink),
-		refs:           1,
-		waitSeconds:    pollerWaitSeconds,
-		visibilitySecs: pollerVisibilitySecs,
-		backoffBase:    5 * time.Millisecond,
-		backoffMax:     20 * time.Millisecond,
-		staggerStep:    0,
-		loopsAlive:     1,
-		started:        true,
-	}
+	return newTestPollerLoops(client, queueURL, inDir, 1)
+}
+
+func newTestPollerLoops(client QueueClient, queueURL string, inDir byte, loops int) *poller {
+	p := newPoller(pollerKey{}, client, queueURL, loops, inDir, nil, context.Background())
+	p.backoffBase = 5 * time.Millisecond
+	p.backoffMax = 20 * time.Millisecond
+	p.emptyWait = 0
+	p.staggerStep = 0
+	p.started = true
+	return p
 }
 
 // countingClient counts receives and deletes, so tests wait on counts
@@ -591,20 +585,84 @@ func TestServeDataBeforeSyn(t *testing.T) {
 }
 
 // TestPollerBackoff fails a receive through the fake's hook and expects
-// the backoff count to grow and then reset after the error is cleared.
+// the backoff count to grow and then reset after the error is cleared,
+// and pins the two backoff regimes through the intervals between
+// consecutive receive calls: a loop failing alone — no other poll in
+// flight, the queue unwatched — retries at the base pace only, never the
+// curve, while a loop failing with another loop's poll in flight backs
+// off along the doubling curve.
 func TestPollerBackoff(t *testing.T) {
-	fake := NewFakeQueue()
-	cc := &countingClient{QueueClient: fake}
-	p := newTestPoller(cc, "fake://up", DirClientToServer)
-	defer p.release()
+	t.Run("reset after a success", func(t *testing.T) {
+		fake := NewFakeQueue()
+		cc := &countingClient{QueueClient: fake}
+		p := newTestPoller(cc, "fake://up", DirClientToServer)
+		defer p.release()
 
-	fake.SetFailNextReceive(xerrors.New("receive broken"))
-	go p.loop(0)
-	waitUntil(t, "backoff count to grow", func() bool { return p.backoffCount() == 1 })
+		fake.SetFailNextReceive(xerrors.New("receive broken"))
+		go p.loop(0)
+		waitUntil(t, "backoff count to grow", func() bool { return p.backoffCount() == 1 })
 
-	fake.SetFailNextReceive(nil)
-	waitUntil(t, "backoff to reset after a success", func() bool {
-		return p.backoffCount() == 0 && p.receiveCalls.Load() >= 2
+		fake.SetFailNextReceive(nil)
+		waitUntil(t, "backoff to reset after a success", func() bool {
+			return p.backoffCount() == 0 && p.receiveCalls.Load() >= 2
+		})
+	})
+
+	// Wide tunables, so a loaded machine cannot blur the two regimes: the
+	// curve's third step is four times the base.
+	const (
+		base = 20 * time.Millisecond
+		max  = 200 * time.Millisecond
+	)
+	t.Run("alone is the base pace", func(t *testing.T) {
+		fake := NewFakeQueue()
+		cc := &failStampClient{QueueClient: fake, failN: 6}
+		p := newTestPoller(cc, "fake://alone", DirClientToServer)
+		p.backoffBase = base
+		p.backoffMax = max
+		defer p.release()
+		go p.loop(0)
+
+		waitUntil(t, "8 receive attempts", func() bool { return cc.count() >= 8 })
+
+		// Attempts 0..5 fail; every sleep is the base pace: the curve
+		// would reach 160ms and 200ms by attempts 3 and 4.
+		for i := 0; i < 6; i++ {
+			g := cc.gap(i)
+			if g < base/2 {
+				t.Fatalf("retry %d came %v after the failure, want the base pace >= %v", i, g, base/2)
+			}
+			if g > max/2 {
+				t.Fatalf("retry %d came %v after the failure: the curve engaged on an unwatched queue (want < %v)", i, g, max/2)
+			}
+		}
+	})
+
+	t.Run("curve with another poll in flight", func(t *testing.T) {
+		fake := NewFakeQueue()
+		// Loop 0 parks in its first long poll; loop 1 fails under its cover.
+		cc := &failStampClient{QueueClient: fake, failN: 6}
+		gate := newGatedClient(cc)
+		p := newTestPollerLoops(gate, "fake://covered", DirClientToServer, 2)
+		p.backoffBase = base
+		p.backoffMax = max
+		defer p.release()
+		go p.loop(0)
+		waitUntil(t, "loop 0 to park in its long poll", func() bool { return gate.entered.Load() })
+		go p.loop(1)
+
+		waitUntil(t, "8 receive attempts", func() bool { return cc.count() >= 8 })
+
+		// Attempts 0..5 fail: base, double, doubled again, then the cap.
+		for i, want := range []time.Duration{base, 2 * base, 4 * base, max, max, max} {
+			g := cc.gap(i)
+			if g < want/2 {
+				t.Fatalf("backoff sleep %d lasted %v, the curve did not engage under another poll's cover (want >= %v)", i, g, want/2)
+			}
+			if g > max+100*time.Millisecond {
+				t.Fatalf("backoff sleep %d lasted %v, cap is %v", i, g, max)
+			}
+		}
 	})
 }
 
@@ -730,10 +788,11 @@ func TestListenerImmediateSYN(t *testing.T) {
 
 // barrierClient parks every receive until the poller context is
 // cancelled, standing in for the service holding a long poll, and counts
-// concurrent receives: the design launches exactly pollerLoops loops, so
-// an entry beyond pollerLoops proves an over-launch.
+// concurrent receives: the design launches exactly the poller's loops, so
+// an entry beyond loops proves an over-launch.
 type barrierClient struct {
 	QueueClient
+	loops   int
 	mu      sync.Mutex
 	inPoll  int
 	seen    int
@@ -741,8 +800,8 @@ type barrierClient struct {
 	overAll int
 }
 
-func newBarrierClient() *barrierClient {
-	return &barrierClient{over: make(chan struct{})}
+func newBarrierClient(loops int) *barrierClient {
+	return &barrierClient{loops: loops, over: make(chan struct{})}
 }
 
 func (b *barrierClient) ReceiveMessage(ctx context.Context, queueURL string, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout int32) ([]Message, error) {
@@ -752,7 +811,7 @@ func (b *barrierClient) ReceiveMessage(ctx context.Context, queueURL string, max
 	b.mu.Lock()
 	b.inPoll++
 	b.seen++
-	if b.inPoll > pollerLoops && b.overAll < b.inPoll {
+	if b.inPoll > b.loops && b.overAll < b.inPoll {
 		b.overAll = b.inPoll
 		select {
 		case <-b.over:
@@ -771,14 +830,14 @@ func (b *barrierClient) ReceiveMessage(ctx context.Context, queueURL string, max
 // TestPollerStartIdempotent drives two getPoller calls onto the same
 // fresh poller key — two dials sharing a queue, the second landing in the
 // insert-to-start window — and starts the poller from both. Only the
-// first start may launch the loops: exactly pollerLoops receive loops may
-// ever run, or the queue gets double long polls for the poller's
-// lifetime. The barrier client holds every loop inside its long poll, so
-// each running loop sits in a concurrent receive; a third concurrent
-// receive means a loop was launched twice.
+// first start may launch the loops: exactly the config's loops may ever
+// run, or the queue gets double long polls for the poller's lifetime.
+// The barrier client holds every loop inside its long poll, so each
+// running loop sits in a concurrent receive; one receive beyond the
+// loops means a loop was launched twice.
 func TestPollerStartIdempotent(t *testing.T) {
-	bc := newBarrierClient()
 	cfg := transportConfig()
+	bc := newBarrierClient(int(cfg.GetPollersOrDefault()))
 	key := pollerKey{queueURL: "fake://idem"}
 	p1 := getPoller(key, bc, "fake://idem", cfg, DirServerToClient, nil, context.Background())
 	p2 := getPoller(key, bc, "fake://idem", cfg, DirServerToClient, nil, context.Background())
@@ -803,20 +862,20 @@ func TestPollerStartIdempotent(t *testing.T) {
 	wg.Wait()
 
 	// Both design loops are now parked inside their long poll.
-	waitUntil(t, "pollerLoops receives to be in flight", func() bool {
+	waitUntil(t, "every loop's receive to be in flight", func() bool {
 		bc.mu.Lock()
 		defer bc.mu.Unlock()
-		return bc.inPoll >= pollerLoops
+		return bc.inPoll >= bc.loops
 	})
 
-	// A third loop from the second start would enter its long poll right
-	// behind them; bound the wait for it and fail if it shows up.
+	// A loop from the second start would enter its long poll right behind
+	// them; bound the wait for it and fail if it shows up.
 	select {
 	case <-bc.over:
 		bc.mu.Lock()
 		over := bc.overAll
 		bc.mu.Unlock()
-		t.Fatalf("over-launch: %d concurrent receives from two start() calls, want pollerLoops=%d", over, pollerLoops)
+		t.Fatalf("over-launch: %d concurrent receives from two start() calls, want loops=%d", over, bc.loops)
 	case <-time.After(500 * time.Millisecond):
 	}
 }

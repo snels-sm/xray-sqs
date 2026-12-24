@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -69,21 +70,27 @@ func (c *failStampClient) gap(at int) time.Duration {
 	return c.stamps[at+1].Sub(c.stamps[at])
 }
 
-// TestPollerBackoffCap drives the loop through consecutive receive errors
-// and asserts the backoff sleeps never exceed the configured cap while the
-// curve still engages: the queue is the transport link, so the shipped
-// backoff ceiling must stay low and must really be the ceiling.
+// TestPollerBackoffCap drives a loop through consecutive receive errors
+// while another loop's poll is in flight — the regime of the full curve —
+// and asserts the backoff sleeps double into the configured cap and never
+// exceed it: the queue is the transport link, so the shipped backoff
+// ceiling must stay low and must really be the ceiling.
 func TestPollerBackoffCap(t *testing.T) {
 	if pollerBackoffMax > 10*time.Second {
 		t.Fatalf("pollerBackoffMax is %v, the shipped cap must stay <= 10s", pollerBackoffMax)
 	}
 	fake := NewFakeQueue()
+	// Loop 0 parks in its first long poll for the whole test; loop 1 is
+	// the loop under test, so every stamp is one of its calls.
 	cc := &failStampClient{QueueClient: fake, failN: 6}
-	p := newTestPoller(cc, "fake://cap", DirServerToClient)
+	gate := newGatedClient(cc)
+	p := newTestPollerLoops(gate, "fake://cap", DirServerToClient, 2)
 	p.backoffBase = 20 * time.Millisecond
 	p.backoffMax = 60 * time.Millisecond
 	t.Cleanup(p.release)
 	go p.loop(0)
+	waitUntil(t, "loop 0 to park in its long poll", func() bool { return gate.entered.Load() })
+	go p.loop(1)
 
 	waitUntil(t, "12 receive attempts", func() bool { return cc.count() >= 12 })
 
@@ -104,7 +111,8 @@ func TestPollerBackoffCap(t *testing.T) {
 }
 
 // gatedClient holds its first receive on a gate, standing in for the service
-// holding a 20s long poll, and tracks how many receives were in flight.
+// holding a 20s long poll, and tracks the polls: when each was issued and
+// how many were in flight.
 type gatedClient struct {
 	QueueClient
 	gate        chan struct{}
@@ -112,9 +120,24 @@ type gatedClient struct {
 	exited      atomic.Bool
 	inFlight    atomic.Int64
 	maxInFlight atomic.Int64
+	// minInFlight is the lowest in-flight count seen since the gate was
+	// entered; the queue loses its cover when it drops to zero.
+	minInFlight atomic.Int64
+
+	mu     sync.Mutex
+	stamps []time.Time
+}
+
+func newGatedClient(client QueueClient) *gatedClient {
+	c := &gatedClient{QueueClient: client, gate: make(chan struct{})}
+	c.minInFlight.Store(math.MaxInt64)
+	return c
 }
 
 func (c *gatedClient) ReceiveMessage(ctx context.Context, queueURL string, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout int32) ([]Message, error) {
+	c.mu.Lock()
+	c.stamps = append(c.stamps, time.Now())
+	c.mu.Unlock()
 	n := c.inFlight.Add(1)
 	for {
 		m := c.maxInFlight.Load()
@@ -122,8 +145,15 @@ func (c *gatedClient) ReceiveMessage(ctx context.Context, queueURL string, maxNu
 			break
 		}
 	}
-	defer c.inFlight.Add(-1)
+	defer func() {
+		if c.entered.Load() {
+			c.trackMin(c.inFlight.Add(-1))
+		} else {
+			c.inFlight.Add(-1)
+		}
+	}()
 	if c.entered.CompareAndSwap(false, true) {
+		c.trackMin(n)
 		select {
 		case <-c.gate:
 		case <-ctx.Done():
@@ -132,6 +162,22 @@ func (c *gatedClient) ReceiveMessage(ctx context.Context, queueURL string, maxNu
 		c.exited.Store(true)
 	}
 	return c.QueueClient.ReceiveMessage(ctx, queueURL, maxNumberOfMessages, waitTimeSeconds, visibilityTimeout)
+}
+
+func (c *gatedClient) trackMin(n int64) {
+	for {
+		m := c.minInFlight.Load()
+		if n >= m || c.minInFlight.CompareAndSwap(m, n) {
+			return
+		}
+	}
+}
+
+// issues returns the issue times of every poll so far, in order.
+func (c *gatedClient) issues() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Time(nil), c.stamps...)
 }
 
 // collectingSink remembers every body it accepted.
@@ -159,9 +205,8 @@ func (s *collectingSink) got() []string {
 // and release returns only after both loops have left.
 func TestPollerParallelReceive(t *testing.T) {
 	fake := NewFakeQueue()
-	gate := &gatedClient{QueueClient: fake, gate: make(chan struct{})}
-	p := newTestPoller(gate, "fake://par", DirServerToClient)
-	p.loopsAlive = 2
+	gate := newGatedClient(fake)
+	p := newTestPollerLoops(gate, "fake://par", DirServerToClient, 2)
 	t.Cleanup(p.release)
 
 	idA, idB := testID(0xA), testID(0xB)
@@ -219,7 +264,126 @@ func TestPollerParallelReceive(t *testing.T) {
 	// including one parked inside a long poll.
 	p.release()
 	p.mu.Lock()
-	alive := p.loopsAlive
+	alive := p.loops
+	p.mu.Unlock()
+	if alive != 0 {
+		t.Fatalf("release returned with %d loops alive", alive)
+	}
+}
+
+// holdingSink accepts every body but returns from each accept only once
+// released, so a test can look at the poller while a batch is being
+// handled.
+type holdingSink struct {
+	entered     chan struct{}
+	proceed     chan struct{}
+	enterOnce   sync.Once
+	releaseOnce sync.Once
+	mu          sync.Mutex
+	bodies      int
+}
+
+func newHoldingSink() *holdingSink {
+	return &holdingSink{entered: make(chan struct{}), proceed: make(chan struct{})}
+}
+
+func (s *holdingSink) accept(body string) bool {
+	s.mu.Lock()
+	s.bodies++
+	s.mu.Unlock()
+	s.enterOnce.Do(func() { close(s.entered) })
+	<-s.proceed
+	return true
+}
+
+// release lets the held accepts return; safe to call more than once.
+func (s *holdingSink) release() {
+	s.releaseOnce.Do(func() { close(s.proceed) })
+}
+
+func (s *holdingSink) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bodies
+}
+
+// TestPollerStaysInFlightAfterBatch pins the pre-issue: loop 0 is parked
+// inside its long poll (the gate), loop 1 receives a batch and its sink
+// holds the accept — the handling — and meanwhile loop 1's next long poll
+// is already in flight, so the queue keeps its cover throughout the
+// handling (I1). Loop 1's polls come a stagger step after loop 0's issue,
+// the first one and the pre-issued one alike (I2).
+func TestPollerStaysInFlightAfterBatch(t *testing.T) {
+	fake := NewFakeQueue()
+	gate := newGatedClient(fake)
+	const stagger = 20 * time.Millisecond
+	p := newTestPollerLoops(gate, "fake://pre", DirServerToClient, 2)
+	p.staggerStep = stagger
+	t.Cleanup(p.release)
+
+	id := testID(0x31)
+	sink := newHoldingSink()
+	t.Cleanup(sink.release)
+	if !p.register(id, sink) {
+		t.Fatal("register failed")
+	}
+	body, err := Encode(dataFrame(id, DirServerToClient, 0, payloadOf(t, 32, 7)))
+	if err != nil {
+		t.Fatalf("Encode: %v", err)
+	}
+
+	go p.loop(0)
+	waitUntil(t, "loop 0 to park in its long poll", func() bool { return gate.entered.Load() })
+	go p.loop(1)
+	waitUntil(t, "loop 1's first poll", func() bool { return len(gate.issues()) >= 2 })
+
+	// Loop 0 issued at issues[0]; loop 1 waited its stagger step behind it.
+	issues := gate.issues()
+	if d := issues[1].Sub(issues[0]); d < stagger {
+		t.Fatalf("loop 1 issued its first poll %v after loop 0, want >= stagger step %v", d, stagger)
+	}
+
+	// The frame lands and loop 1 hands it to the sink, which holds the
+	// accept: the handling is in progress from here on.
+	if err := fake.SendMessage(context.Background(), "fake://pre", body); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+	select {
+	case <-sink.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the frame never reached the sink")
+	}
+
+	// The accept has not returned, and loop 1's next poll is already out
+	// next to loop 0's: the cover never dropped below one while the batch
+	// was handled, and the frame is still in the queue until the handoff.
+	waitUntil(t, "loop 1's next poll to be issued during the handling", func() bool {
+		return len(gate.issues()) >= 3
+	})
+	if got := gate.minInFlight.Load(); got < 1 {
+		t.Fatalf("the queue lost its cover during the handling: in flight dropped to %d", got)
+	}
+	if n := len(fake.Bodies("fake://pre")); n != 1 {
+		t.Fatalf("%d frame(s) in the queue while the accept is held, want the 1 undeleted", n)
+	}
+	// The pre-issued poll, too, came a stagger step after loop 0's issue.
+	issues = gate.issues()
+	if d := issues[2].Sub(issues[0]); d < stagger {
+		t.Fatalf("loop 1 issued its next poll %v after loop 0's issue, want >= stagger step %v", d, stagger)
+	}
+
+	// The accept returns; the frame is deleted after the handoff and the
+	// queue drains.
+	sink.release()
+	waitUntil(t, "the handed-off frame to be deleted", func() bool { return len(fake.Bodies("fake://pre")) == 0 })
+	if got := sink.count(); got != 1 {
+		t.Fatalf("the sink accepted %d frames, want exactly 1", got)
+	}
+
+	close(gate.gate)
+	p.release()
+	p.mu.Lock()
+	alive := p.loops
 	p.mu.Unlock()
 	if alive != 0 {
 		t.Fatalf("release returned with %d loops alive", alive)
