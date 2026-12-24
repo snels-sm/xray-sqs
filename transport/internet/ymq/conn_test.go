@@ -517,19 +517,20 @@ func TestConnInvalidFramesIgnored(t *testing.T) {
 	c.enqueue(dataFrame(id, DirClientToServer, 0, payloadOf(t, 64, 0x01)))
 	// Someone else's stream.
 	c.enqueue(dataFrame(otherID, DirServerToClient, 0, payloadOf(t, 64, 0x02)))
-	// A body with the reserved flag bit set: Decode rejects it before the
-	// conn ever sees a frame, exactly as the poller path does via accept.
+	// An ACK whose payload is not a whole number of SACK ranges: Decode
+	// rejects it before the conn ever sees a frame, exactly as the poller
+	// path does via accept.
 	h := make([]byte, HeaderLen)
 	h[0] = Version
-	h[1] = flagReservedBit | CodecRaw
+	h[1] = flagACK | CodecRaw
 	h[2] = DirServerToClient
-	binary.BigEndian.PutUint32(h[28:32], 64)
-	body := base64.StdEncoding.EncodeToString(append(h, payloadOf(t, 64, 0x03)...))
+	binary.BigEndian.PutUint32(h[28:32], 1)
+	body := base64.StdEncoding.EncodeToString(append(h, 0x03))
 	if _, err := Decode(body); err == nil {
-		t.Fatal("Decode accepted a reserved-flag body")
+		t.Fatal("Decode accepted an ACK with a non-multiple-of-12 payload")
 	}
 	if c.accept(body) {
-		t.Fatal("accept consumed a reserved-flag body")
+		t.Fatal("accept consumed an invalid ACK body")
 	}
 	// Wrong conn id through the full poller entry.
 	wrong, err := Encode(dataFrame(otherID, DirServerToClient, 0, payloadOf(t, 64, 0x04)))
