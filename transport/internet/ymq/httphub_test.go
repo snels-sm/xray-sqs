@@ -802,10 +802,22 @@ func waitGoroutines(t *testing.T, baseline int) {
 	}
 }
 
+// curlHas tells whether the installed curl knows flag: an unknown option
+// makes curl exit 2 before it even reads --help.
+func curlHas(t *testing.T, curl, flag string) bool {
+	t.Helper()
+	out, code := curlRun(t, curl, flag, "--help")
+	if code != 0 {
+		t.Logf("curl without %s (exit %d): %s", flag, code, strings.TrimSpace(out))
+	}
+	return code == 0
+}
+
 // TestHTTPCurlTranscript drives the real listener with curl and prints the
 // exchange verbatim for the evidence file: a valid token gets 200 with
-// the three stream headers and the held frames, over HTTP/1.1 and h2c; a
-// garbage token gets 404. The stream of a live conn stays open, so curl
+// the three stream headers and the held frames, over HTTP/1.1 and h2c (h2c
+// only where the installed curl has --http2-prior-knowledge); a garbage
+// token gets 404. The stream of a live conn stays open, so curl
 // is cut by --max-time (exit 28) after what it received.
 func TestHTTPCurlTranscript(t *testing.T) {
 	curl, err := exec.LookPath("curl")
@@ -823,10 +835,17 @@ func TestHTTPCurlTranscript(t *testing.T) {
 
 	deaths := map[string]*dlDeadLog{}
 	streams := map[string][16]byte{}
-	for _, c := range []struct {
+	variants := []struct {
 		name string
 		n    byte
-	}{{"h1", 21}, {"h2c", 22}} {
+	}{{"h1", 21}}
+	if curlHas(t, curl, "--http2-prior-knowledge") {
+		variants = append(variants, struct {
+			name string
+			n    byte
+		}{"h2c", 22})
+	}
+	for _, c := range variants {
 		id := httpID(c.n)
 		tok := mustToken(t, btKeys[0], id)
 		dead := newDlDeadLog()
@@ -842,16 +861,17 @@ func TestHTTPCurlTranscript(t *testing.T) {
 	}
 
 	fmt.Printf("\n=== curl transcript: ymq download stream listener on 127.0.0.1:%d ===\n", port)
-	cases := []struct {
+	type curlCase struct {
 		name string
 		args []string
 		url  string
 		code int
-	}{
-		{"valid token, HTTP/1.1", []string{"-sS", "-i", "--max-time", "1"}, valid["h1"], 28},
-		{"valid token, h2c prior knowledge", []string{"-sS", "-i", "--http2-prior-knowledge", "--max-time", "1"}, valid["h2c"], 28},
-		{"garbage token", []string{"-sS", "-i"}, fmt.Sprintf("http://127.0.0.1:%d/ymq/not-a-token", port), 0},
 	}
+	cases := []curlCase{{"valid token, HTTP/1.1", []string{"-sS", "-i", "--max-time", "1"}, valid["h1"], 28}}
+	if _, ok := streams["h2c"]; ok {
+		cases = append(cases, curlCase{"valid token, h2c prior knowledge", []string{"-sS", "-i", "--http2-prior-knowledge", "--max-time", "1"}, valid["h2c"], 28})
+	}
+	cases = append(cases, curlCase{"garbage token", []string{"-sS", "-i"}, fmt.Sprintf("http://127.0.0.1:%d/ymq/not-a-token", port), 0})
 	for _, c := range cases {
 		out, code := curlRun(t, curl, append(c.args, c.url)...)
 		if code != c.code {
