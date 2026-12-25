@@ -868,7 +868,6 @@ func TestHTTPCurlTranscript(t *testing.T) {
 			t.Errorf("%d downlink death(s) over the %s stream, last %v; want one of ErrClientGone", dead.count(), name, err)
 		}
 	}
-
 }
 
 // TestHTTPHeldGetReleasedOnCancel abandons a GET-first dial before its SYN

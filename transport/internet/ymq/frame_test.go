@@ -498,8 +498,10 @@ func TestFrameGolden(t *testing.T) {
 	// Bit 7 is ACK: raw codec, server to client, off 7, SACK ranges
 	// (20, 100), (200, 50), (1000, 1460).
 	const ackWant = "AYABAAABAgMEBQYHCAkKCwwNDg8AAAAAAAAABwAAACQAAAAAAAAAFAAAAGQAAAAAAAAAyAAAADIAAAAAAAAD6AAABbQ="
-	body, err = Encode(&Frame{ACK: true, Dir: DirServerToClient, ConnID: connID, Off: 7,
-		Payload: sackPayload([2]uint64{20, 100}, [2]uint64{200, 50}, [2]uint64{1000, 1460})})
+	body, err = Encode(&Frame{
+		ACK: true, Dir: DirServerToClient, ConnID: connID, Off: 7,
+		Payload: sackPayload([2]uint64{20, 100}, [2]uint64{200, 50}, [2]uint64{1000, 1460}),
+	})
 	if err != nil {
 		t.Fatalf("Encode ACK: %v", err)
 	}
