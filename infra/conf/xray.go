@@ -21,6 +21,8 @@ import (
 	"github.com/xtls/xray-core/proxy/vless/inbound"
 	"github.com/xtls/xray-core/proxy/vless/outbound"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/tls"
+	"github.com/xtls/xray-core/transport/internet/ymq"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -196,6 +198,9 @@ func (c *InboundDetourConfig) Build() (*core.InboundHandlerConfig, error) {
 	if err := validateXDrive(ts, receiverSettings.StreamSettings, receiverSettings.PortList); err != nil {
 		return nil, err
 	}
+	if err := validateYMQ(ts, receiverSettings.StreamSettings, receiverSettings.PortList, c.ListenOn); err != nil {
+		return nil, err
+	}
 
 	return &core.InboundHandlerConfig{
 		Tag:              c.Tag,
@@ -303,6 +308,106 @@ func validateXDrive(ts proto.Message, ss *internet.StreamConfig, pl *net.PortLis
 	return nil
 }
 
+// validateYMQ allows only encrypted VLESS on ymq, with native multiplex on every client connection.
+// listen is the inbound's listen address, nil for any address.
+func validateYMQ(ts proto.Message, ss *internet.StreamConfig, pl *net.PortList, listen *Address) error {
+	if ss == nil || ss.ProtocolName != "ymq" {
+		return nil
+	}
+	switch c := ts.(type) {
+	case *outbound.Config:
+		// The hybrid client (up without down) needs hmacKey to bind its download
+		// stream; the ymq settings Build has already refused one without it.
+		a, err := c.Vnext.User.Account.GetInstance()
+		if err != nil {
+			return err
+		}
+		account := a.(*vless.Account)
+		if account.Flow != "" {
+			return errors.New(`the ymq transport doesn't support VLESS "flow"`)
+		}
+		if account.Encryption == "none" {
+			return errors.New(`the ymq transport needs VLESS "encryption", run "xray vlessenc" to get one`)
+		}
+		// Reverse opens its own multiplexed connection.
+		if account.Reverse == nil {
+			if c.Multiplex == nil {
+				c.Multiplex = &vless.Multiplex{Concurrency: 128}
+			}
+			if c.Multiplex.XudpProxyUDP443 == "skip" {
+				return errors.New(`the ymq transport does not support "xudpProxyUDP443":"skip"`)
+			}
+		}
+		if account.Testpre != 0 {
+			return errors.New(`the ymq transport doesn't support VLESS "testpre"`)
+		}
+	case *inbound.Config:
+		if c.Decryption == "none" {
+			return errors.New(`the ymq transport needs VLESS "decryption", run "xray vlessenc" to get one`)
+		}
+		for _, user := range c.Users {
+			a, err := user.Account.GetInstance()
+			if err != nil {
+				return err
+			}
+			if a.(*vless.Account).Flow != "" {
+				return errors.New(`the ymq transport doesn't support VLESS "flow"`)
+			}
+		}
+		// every port would run its own poller on the same queues, and each of them would accept the same session
+		if pl != nil && len(pl.Ports()) != 1 {
+			return errors.New("the ymq transport can only listen on one port")
+		}
+		if cfg := ymqSettingsOf(ss); cfg != nil && cfg.HybridServer() {
+			// The GET of the download stream carries the one-time bind token: in
+			// clear it may only travel as far as the reverse proxy or CDN origin
+			// on this machine that terminates TLS.
+			if host := listenHost(listen); ss.SecurityType != serial.GetMessageType(&tls.Config{}) && !isLoopbackHost(host) {
+				if host == "" {
+					host = "any address"
+				}
+				errors.LogWarning(context.Background(), `ymq: the hybrid download stream listens without TLS on `, host, `; keep it on a loopback address behind a TLS-terminating reverse proxy or CDN origin, or set "security": "tls"`)
+			}
+		}
+	default:
+		return errors.New("the ymq transport can only be used by VLESS")
+	}
+	return nil
+}
+
+// ymqSettingsOf returns the ymq settings carried by a stream config, nil when
+// it has none.
+func ymqSettingsOf(ss *internet.StreamConfig) *ymq.Config {
+	if ss == nil {
+		return nil
+	}
+	for _, ts := range ss.TransportSettings {
+		if ts.ProtocolName != "ymq" {
+			continue
+		}
+		s, err := ts.Settings.GetInstance()
+		if err != nil {
+			return nil
+		}
+		config, _ := s.(*ymq.Config)
+		return config
+	}
+	return nil
+}
+
+// listenHost returns the host an inbound listens on, "" for any address: what
+// isLoopbackHost needs to tell a listener that is only reachable from this
+// machine.
+func listenHost(listen *Address) string {
+	if listen == nil || listen.Address == nil {
+		return ""
+	}
+	if listen.Family().IsDomain() {
+		return listen.Domain()
+	}
+	return listen.IP().String()
+}
+
 // Build implements Buildable.
 func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 	if c.ProxySettings != nil {
@@ -383,6 +488,9 @@ func (c *OutboundDetourConfig) Build() (*core.OutboundHandlerConfig, error) {
 		}
 	}
 	if err := validateXDrive(ts, senderSettings.StreamSettings, nil); err != nil {
+		return nil, err
+	}
+	if err := validateYMQ(ts, senderSettings.StreamSettings, nil, nil); err != nil {
 		return nil, err
 	}
 	if err := validateOutboundTransportSecurity(rawConfig, senderSettings); err != nil {

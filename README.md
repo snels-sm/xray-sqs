@@ -2,33 +2,6 @@
 
 [Project X](https://github.com/XTLS) originates from XTLS protocol, providing a set of network tools such as [Xray-core](https://github.com/XTLS/Xray-core) and [REALITY](https://github.com/XTLS/REALITY).
 
-## Sponsors
-
-[![Remnawave](https://github.com/user-attachments/assets/a22d34ae-01ee-441c-843a-85356748ed1e)](https://docs.rw)
-
-[![Happ](https://github.com/user-attachments/assets/14055dab-e8bb-48bd-89e8-962709e4098e)](https://happ.su)
-
-[![BlancVPN](https://github.com/user-attachments/assets/9145ea7d-5da3-446e-8143-710dba4292c3)](https://blanc.link/VMTSDqW)
-
-[**Sponsor Xray-core**](https://github.com/XTLS/Xray-core/issues/3668)
-
-## Donation & NFTs
-
-### [Collect a Project X NFT to support the development of Project X!](https://opensea.io/item/ethereum/0x5ee362866001613093361eb8569d59c4141b76d1/1)
-
-[<img alt="Project X NFT" width="150px" src="https://raw2.seadn.io/ethereum/0x5ee362866001613093361eb8569d59c4141b76d1/7fa9ce900fb39b44226348db330e32/8b7fa9ce900fb39b44226348db330e32.svg" />](https://opensea.io/item/ethereum/0x5ee362866001613093361eb8569d59c4141b76d1/1)
-
-- **TRX(Tron)/USDT/USDC: `TNrDh5VSfwd4RPrwsohr6poyNTfFefNYan`**
-- **TON: `UQApeV-u2gm43aC1uP76xAC1m6vCylstaN1gpfBmre_5IyTH`**
-- **BTC: `1JpqcziZZuqv3QQJhZGNGBVdCBrGgkL6cT`**
-- **XMR: `4ABHQZ3yJZkBnLoqiKvb3f8eqUnX4iMPb6wdant5ZLGQELctcerceSGEfJnoCk6nnyRZm73wrwSgvZ2WmjYLng6R7sR67nq`**
-- **SOL/USDT/USDC: `3x5NuXHzB5APG6vRinPZcsUv5ukWUY1tBGRSJiEJWtZa`**
-- **ETH/USDT/USDC: `0xDc3Fe44F0f25D13CACb1C4896CD0D321df3146Ee`**
-- **Project X NFT: https://opensea.io/item/ethereum/0x5ee362866001613093361eb8569d59c4141b76d1/1**
-- **VLESS NFT: https://opensea.io/collection/vless**
-- **REALITY NFT: https://opensea.io/item/ethereum/0x5ee362866001613093361eb8569d59c4141b76d1/2**
-- **Related links: [VLESS Post-Quantum Encryption](https://github.com/XTLS/Xray-core/pull/5067), [XHTTP: Beyond REALITY](https://github.com/XTLS/Xray-core/discussions/4113), [Announcement of NFTs by Project X](https://github.com/XTLS/Xray-core/discussions/3633)**
-
 ## License
 
 [Mozilla Public License Version 2.0](https://github.com/XTLS/Xray-core/blob/main/LICENSE)
@@ -36,42 +9,6 @@
 ## Documentation
 
 [Project X Official Website](https://xtls.github.io)
-
-## Telegram
-
-[Project X Channel](https://t.me/projectXtls)
-
-[Project X](https://t.me/projectXray) (中文 / English)
-
-[Project VLESS](https://t.me/projectVless) (Русский)
-
-[Project XHTTP](https://t.me/projectXhttp) (Persian)
-
-## Installation
-
-- Linux Script
-  - [XTLS/Xray-install](https://github.com/XTLS/Xray-install) (**Official**)
-- Docker
-  - [ghcr.io/xtls/xray-core](https://ghcr.io/xtls/xray-core) (**Official**)
-  - [teddysun/xray](https://hub.docker.com/r/teddysun/xray)
-  - [wulabing/xray_docker](https://github.com/wulabing/xray_docker)
-- Web Panel
-  - [Remnawave](https://github.com/remnawave/panel)
-  - [3X-UI](https://github.com/MHSanaei/3x-ui)
-  - [PasarGuard](https://github.com/PasarGuard/panel)
-  - [Xray-UI](https://github.com/qist/xray-ui)
-  - [X-Panel](https://github.com/xeefei/X-Panel)
-  - [Marzban](https://github.com/Gozargah/Marzban)
-  - [Hiddify](https://github.com/hiddify/Hiddify-Manager)
-  - [TX-UI](https://github.com/AghayeCoder/tx-ui)
-  - [CELERITY](https://github.com/ClickDevTech/CELERITY-panel)
-- One Click
-  - [xray-reality](https://github.com/sajjaddg/xray-reality), [Xray_bash_onekey](https://github.com/hello-yunshu/Xray_bash_onekey)
-  - [v2ray-agent](https://github.com/mack-a/v2ray-agent), [Xray_onekey](https://github.com/wulabing/Xray_onekey)
-- Magisk
-  - [Magic_V2Ray](https://github.com/vincentng295/Magic_V2Ray)
-- Homebrew
-  - `brew install xray`
 
 ## Usage
 
@@ -83,89 +20,9 @@
   - [XTLS/Xray-examples](https://github.com/XTLS/Xray-examples)
   - [lxhao61/integrated-examples](https://github.com/lxhao61/integrated-examples)
 
-## GUI Clients
-
-- OpenWrt
-  - [PassWall](https://github.com/Openwrt-Passwall/openwrt-passwall), [PassWall 2](https://github.com/Openwrt-Passwall/openwrt-passwall2)
-  - [ShadowSocksR Plus+](https://github.com/fw876/helloworld)
-  - [luci-app-xray](https://github.com/yichya/luci-app-xray) ([openwrt-xray](https://github.com/yichya/openwrt-xray))
-- Asuswrt-Merlin
-  - [XRAYUI](https://github.com/DanielLavrushin/asuswrt-merlin-xrayui)
-  - [fancyss](https://github.com/hq450/fancyss)
-- Windows
-  - [v2rayN](https://github.com/2dust/v2rayN)
-  - [GenyConnect](https://github.com/genyleap/GenyConnect)
-  - [OneXray](https://github.com/OneXray/OneXray)
-  - [XrayUI-dev](https://github.com/PhoenixNil/XrayUI-dev)
-  - [keqdroid](https://github.com/Lemonochka/keqdroid)
-- Android
-  - [v2rayNG](https://github.com/2dust/v2rayNG)
-  - [SaeedDev94/Xray](https://github.com/SaeedDev94/Xray)
-  - [SimpleXray](https://github.com/lhear/SimpleXray)
-  - [XrayFA](https://github.com/Q7DF1/XrayFA)
-  - [OneXray](https://github.com/OneXray/OneXray)
-  - [AsteriskNG](https://github.com/Asterisk4Magisk/AsteriskNG)
-  - [keqdroid](https://github.com/Lemonochka/keqdroid)
-- iOS & macOS arm64 & tvOS
-  - [Happ](https://apps.apple.com/app/happ-proxy-utility/id6504287215) | [Happ tvOS](https://apps.apple.com/us/app/happ-proxy-utility-for-tv/id6748297274)
-  - [Streisand](https://apps.apple.com/app/streisand/id6450534064)
-  - [OneXray](https://github.com/OneXray/OneXray)
-  - [INCY](https://apps.apple.com/en/app/incy/id6756943388)
-- macOS arm64 & x64
-  - [Happ](https://apps.apple.com/app/happ-proxy-utility/id6504287215)
-  - [V2rayU](https://github.com/yanue/V2rayU)
-  - [V2RayXS](https://github.com/tzmax/V2RayXS)
-  - [OneXray](https://github.com/OneXray/OneXray)
-  - [v2rayN](https://github.com/2dust/v2rayN)
-  - [GenyConnect](https://github.com/genyleap/GenyConnect)
-  - [INCY](https://apps.apple.com/en/app/incy/id6756943388)
-- Linux
-  - [v2rayA](https://github.com/v2rayA/v2rayA)
-  - [v2rayN](https://github.com/2dust/v2rayN)
-  - [GenyConnect](https://github.com/genyleap/GenyConnect)
-  - [OneXray](https://github.com/OneXray/OneXray)
-  - [keqdroid](https://github.com/Lemonochka/keqdroid)
-- HarmonyOS
-  - [Hey](https://github.com/popsiclelmlm/Hey)
-
-<details>
-<summary>Project listing criteria</summary>
-
-To submit a project to the [README](https://github.com/XTLS/Xray-core#readme), open a [pull request](https://github.com/XTLS/Xray-core/pulls). Projects are listed under these rules:
-
-- Only submit projects that build their core experience on Xray-core and follow Xray's protocol choices and security requirements; merely offering it as an interchangeable core does not qualify.
-- Projects must have been maintained for at least one month and have at least 30 stars.
-- Projects with no activity for three months will be removed.
-- Closed-source iOS clients must be submitted by their developers.
-
-</details>
-
-## Others that support VLESS, XTLS, REALITY, XUDP, PLUX...
-
-- iOS & macOS arm64 & tvOS
-  - [Anywhere](https://github.com/NodePassProject/Anywhere)
-  - [Shadowrocket](https://apps.apple.com/app/shadowrocket/id932747118)
-  - [Loon](https://apps.apple.com/us/app/loon/id1373567447)
-  - [Egern](https://apps.apple.com/us/app/egern/id1616105820)
-  - [Quantumult X](https://apps.apple.com/us/app/quantumult-x/id1443988620)
-- Xray Tools
-  - [xray-knife](https://github.com/lilendian0x00/xray-knife)
-  - [xray-checker](https://github.com/kutovoys/xray-checker)
-- Xray Wrapper
-  - [XTLS/libXray](https://github.com/XTLS/libXray)
-  - [xtls-sdk](https://github.com/remnawave/xtls-sdk)
-  - [AndroidLibXrayLite](https://github.com/2dust/AndroidLibXrayLite)
-  - [flutter_vless](https://github.com/XIIIFOX/flutter_vless)
-- Cores
-  - [Amnezia VPN](https://github.com/amnezia-vpn)
-  - [mihomo](https://github.com/MetaCubeX/mihomo)
-  - [sing-box](https://github.com/SagerNet/sing-box)
-
 ## Contributing
 
 For code contributions, please read [CONTRIBUTING.md](CONTRIBUTING.md) and [Code of Conduct](https://github.com/XTLS/Xray-core/blob/main/CODE_OF_CONDUCT.md) before opening a pull request.
-
-[Ask DeepWiki](https://deepwiki.com/XTLS/Xray-core) might be helpful.
 
 ## Credits
 
@@ -246,10 +103,229 @@ GOOS=linux GOARCH=mipsle GOMIPS=hardfloat CGO_ENABLED=0 go build -o xray -trimpa
 GOOS=linux GOARCH=mipsle GOMIPS=softfloat CGO_ENABLED=0 go build -o xray -trimpath -buildvcs=false -ldflags="-X github.com/xtls/xray-core/core.build=REPLACE -s -w -buildid=" -v ./main
 ```
 
-## Stargazers over time
+## YMQ transport
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=xtls/xray-core&type=date&theme=dark&legend=top-left" />
-  <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=xtls/xray-core&type=date&legend=top-left" />
-  <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=xtls/xray-core&type=date&legend=top-left" />
-</picture>
+YMQ is a VLESS transport that runs a connection over Yandex Message Queue, so the server never has an address the client could see: both sides only touch the queue service. It comes in two forms.
+
+### Pair mode in ten lines
+
+1. A pair of queues carries a VLESS connection: the client sends into one queue (`up`), the server sends into the other (`down`).
+2. Both sides authenticate to the queue service with SigV4 static keys (`accessKey`/`secretKey` of a service account).
+3. `provision` controls queue creation: `ensure` creates missing queues and repairs their retention, `warn` only warns, `off` assumes they exist.
+4. Queue retention is configurable via `retentionSecs` (60 s to 14 days); `ensure` fixes a mismatched value.
+5. The inbound is VLESS-only (`validateYMQ` enforces it) with its native mux, so many TCP connections multiplex over one YMQ connection.
+6. Every message pays a queue round trip; the latency sits in that one hop, a few hundred milliseconds per queue hop (measured p50 ~0.6 s per queue hop, about 1.2 s per echo round trip).
+7. Long polling keeps the download queue occupied, so an established connection wakes quickly after idle.
+8. The client never learns the server's IP; the only endpoint it needs is the queue service.
+9. The wire format is a fixed 32-byte frame header plus a payload, base64-encoded inside SQS-compatible messages.
+10. Outside the mux, nothing else changes: proxies, routing and DNS behave as with any other Xray transport.
+
+### Hybrid mode
+
+Hybrid keeps the queue for the upload direction only and takes the download direction off the queue: the server serves each client's download over an HTTP GET stream on the inbound's own port (typically behind a CDN). Upload still goes through one queue per client.
+
+- **What the server does.** It polls every client's `upQueues` entry (one poller per queue, running `pollers` long-poll loops each; default 2) and listens with HTTP on the inbound port. Frames arriving over a queue and a GET stream are bound into a single connection in whatever order they arrive.
+- **What the client needs.** Its own `up` queue URL, the SigV4 keys, the shared `hmacKey` of its queue, and the CDN host as the VLESS destination (in the flat VLESS `settings` form this is `address`; the upstream `vnext` array form is not kept in this fork). `security` is usually `tls` toward the CDN, and `provision` is `off` - the client must not create queues.
+- **Uplink TLS.** The queue connection verifies the queue service's own certificate: the stream's `tlsSettings.serverName`, its pinned certificate hashes and any fronting destination do not apply to it, while socket options, the uTLS fingerprint, the ALPN list and an explicit `allowInsecure` apply to both connections.
+- **How binding works.** The client puts an HMAC token (`hmacKey` over the connection id and a nonce) into the GET path. The server verifies the token against every queue's key *before* it holds or binds anything: a wrong token gets a 404 and nothing is attached. A verified GET is answered with 200 and no-buffering headers immediately, and the server sends a keepalive PING down the stream every `streamKeepaliveSecs` so the CDN does not cut an idle response. The token is single-use; after the bind it is worthless.
+- **Reliability.** The server ACKs everything it receives, with SACK ranges, *on the stream only* - the client-to-server queue messages carry no acknowledgements. The client retransmits unacknowledged segments after `ackTimeoutMs`, keeps at most `ackWindowBytes` in flight, and repairs a lost segment faster from SACK. A hard reorder cap (`reorderCapBytes`) bounds the reorder buffer; exceeding it resets the connection instead of buffering forever.
+- **No resume.** A cut stream is a dead connection: the client tears it down and the mux re-dials, the same way XHTTP does. There is no stream resumption.
+
+### Config examples
+
+All three examples pass `xray run -test -c <file>` on this tree. The VLESS `id` and `encryption`/`decryption` values are placeholders; generate real ones with `xray vlessenc`. Note that this fork keeps `vnext` removed, so the client example uses the flat VLESS `settings` form (`address`, `port`, `id`, `encryption`).
+
+A server with a queue pair:
+
+```json
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "ymq-in",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "27848739-7e62-4138-9fd3-098a63964b6b"
+          }
+        ],
+        "decryption": "mlkem768x25519plus.native.600s.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+      },
+      "streamSettings": {
+        "network": "ymq",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "ymq.example.com"
+        },
+        "ymqSettings": {
+          "up": "https://example.invalid/up",
+          "down": "https://example.invalid/down",
+          "accessKey": "a",
+          "secretKey": "b"
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}
+```
+
+Replace the queue URLs, the SigV4 keys, the VLESS id/decryption and the TLS server name.
+
+A hybrid server with one queue per client:
+
+```json
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "ymq-in",
+      "port": 443,
+      "protocol": "vless",
+      "settings": {
+        "clients": [
+          {
+            "id": "27848739-7e62-4138-9fd3-098a63964b6b"
+          }
+        ],
+        "decryption": "mlkem768x25519plus.native.600s.AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+      },
+      "streamSettings": {
+        "network": "ymq",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "ymq.example.com"
+        },
+        "ymqSettings": {
+          "region": "ru-central1",
+          "accessKey": "<service-account-key-id>",
+          "secretKey": "<service-account-secret>",
+          "upQueues": [
+            {
+              "queue": "https://message-queue.api.cloud.yandex.net/<folder-id>/ymq-client-1",
+              "hmacKey": "0123456789abcdef0123456789abcdef"
+            },
+            {
+              "queue": "https://message-queue.api.cloud.yandex.net/<folder-id>/ymq-client-2",
+              "hmacKey": "fedcba9876543210fedcba9876543210"
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}
+```
+
+Replace the SigV4 keys of the server's service account and, in every `upQueues` entry, the queue URL and the client's `hmacKey` (at least 16 bytes).
+
+A hybrid client (client 2 of the server above):
+
+```json
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "socks-in",
+      "listen": "127.0.0.1",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {
+        "udp": true
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "address": "ymq.example.com",
+        "port": 443,
+        "id": "27848739-7e62-4138-9fd3-098a63964b6b",
+        "encryption": "mlkem768x25519plus.native.0rtt.ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"
+      },
+      "streamSettings": {
+        "network": "ymq",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "ymq.example.com"
+        },
+        "ymqSettings": {
+          "up": "https://message-queue.api.cloud.yandex.net/<folder-id>/ymq-client-2",
+          "hmacKey": "fedcba9876543210fedcba9876543210",
+          "path": "/ymq/",
+          "provision": "off",
+          "region": "ru-central1",
+          "accessKey": "<service-account-key-id>",
+          "secretKey": "<service-account-secret>"
+        }
+      }
+    },
+    {
+      "tag": "direct",
+      "protocol": "freedom"
+    }
+  ]
+}
+```
+
+Replace the client's queue URL, its SigV4 keys, its `hmacKey` (the same value the server lists for this queue) and the VLESS id/encryption.
+
+### IAM recipe
+
+Each client gets its own cloud folder, so the isolation boundary is the folder. Per client:
+
+1. `yc resource-manager folder create ymq-<client>` - a folder per client.
+2. `yc iam service-account create ymq-<client>` - a service account in that folder.
+3. `yc resource-manager folder add-access-binding --role ymq.writer --service-account-id <sa-id> <folder-id>` - the client's SA may write to (and create) queues in its own folder, nothing else.
+4. `yc iam access-key create --service-account-id <sa-id>` - a static access key for the client's SigV4 credentials.
+5. An `hmacKey` per client: `openssl rand -base64 32`; it goes into the client's config and into the matching `upQueues` entry on the server.
+6. The queue `up` in the client folder is created either by the server's `provision: "ensure"` or by hand.
+
+The server's service account gets `ymq.admin` on every client folder so `ensure` can create and inspect the `up` queues (with `provision: "off"`, read access on every folder is enough).
+
+Per the Yandex docs, `ymq.writer` grants write, create and list, but no read; confirm with the isolation probe before relying on it. With a client key, run the probe against its `probe` queue: `SendMessage` and `ReceiveMessage`. Note that YMQ reports authorization failures as HTTP 400 with an `AccessDeniedException` payload, not as HTTP 403.
+
+### CDN requirements
+
+The download stream is one long HTTP GET response, so the CDN or reverse proxy in front of the server must:
+
+- pass the request path through untouched - the bind token lives in the path;
+- never buffer the response: the server answers with `X-Accel-Buffering: no` and `Content-Type: text/event-stream` already sent, and the CDN must honor that;
+- keep idle connections open for at least 60 s - or at least the configured `streamKeepaliveSecs` keepalive interval;
+- wait at least 15 s for the first byte, to cover the GET-before-SYN order in which the client opens the stream before its queue SYN arrives.
+
+Origin TLS is either terminated by xray itself (`security: "tls"` with `tlsSettings` and a certificate on the inbound) or by a reverse proxy, in which case the inbound uses `security: "none"` on a loopback or firewalled listener. On a reverse proxy, disable or scrub path logging: the bind token appears in the path. It is single-use and useless after the bind, but it still ties a download to a connection.
+
+### Cost model
+
+Polling dominates: with the default of 2 poll loops per queue, two 20 s loops make 8,640 calls per day per queue (about 1.3 M calls per month for 5 queues). Keepalive adds one PONG per live connection per 20 s (one queue call). The client sends no acknowledgements: ACKs ride the free stream. The knobs are `pollers` (1..10) and `streamKeepaliveSecs`; the per-million price is left to the operator to fill in from the current Yandex Message Queue tariff.
+
+### Operational notes
+
+Log lines to expect: `conn <id> bound on queue <i>` when a GET stream binds; warning lines for the 404 classes (bad token, token signed with the wrong queue's key, unknown connection id); and `reorder buffer over reorderCapBytes` followed by a reset when the hard cap is hit.
+
+Intentional pair-visible changes: the reorder buffer is capped hard (reset instead of buffering forever), with the default raised from 2 MiB to 8 MiB; the poller issues its next receive before handling the last batch; and `Build` rejects an explicit `reorderCapBytes` below what the peer can have in flight while a hole is repaired.
+
+Limitations: no HTTP/3, no REALITY, no stream resume.
+

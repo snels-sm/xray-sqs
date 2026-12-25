@@ -1,0 +1,96 @@
+syntax = "proto3";
+
+package xray.transport.internet.ymq;
+option go_package = "github.com/xtls/xray-core/transport/internet/ymq;ymq";
+
+message Config {
+  // Queue reference used by the client side to send and the server side to
+  // poll; a full queue URL (used as is) or a queue name (resolved to a URL by
+  // provisioning). No default; required.
+  string up = 1;
+
+  // The opposite queue of the pair, same rules as up. No default; required.
+  string down = 2;
+
+  // SQS-compatible API endpoint. Empty means the client falls back to the
+  // Yandex Message Queue endpoint (https://message-queue.api.cloud.yandex.net).
+  string endpoint = 3;
+
+  // SigV4 signing region, e.g. "ru-central1". No default; required.
+  string region = 4;
+
+  // Static access key ID of the service account. No default; required.
+  string access_key = 5;
+
+  // Static secret access key of the service account. No default; required.
+  string secret_key = 6;
+
+  // Maximum payload bytes carried by one frame; default 196576.
+  int32 segment_bytes = 7;
+
+  // Write flush interval in milliseconds; default 20.
+  int32 flush_interval_ms = 8;
+
+  // Concurrent queue-send goroutines per connection; default 4.
+  int32 send_concurrency = 9;
+
+  // Reorder buffer hard cap in bytes: a hole that keeps pending bytes over
+  // the cap resets the connection (RST) instead of growing the buffer
+  // without bound; default 8388608.
+  int32 reorder_cap_bytes = 10;
+
+  // Gap timer in milliseconds before an unrecovered hole tears the stream
+  // down; default 30000.
+  int32 gap_timeout_ms = 11;
+
+  // Idle timeout in seconds without traffic before teardown; default 300.
+  int32 idle_timeout_secs = 12;
+
+  // Payload codec for the stream: "none" (default) or "flate".
+  string compression = 13;
+
+  // Queue provisioning mode: "ensure" (default), "warn" or "off".
+  string provision = 14;
+
+  // Requested queue message retention in seconds; default 86400.
+  int64 retention_secs = 15;
+
+  // Hybrid server: one up queue per client, polled by the listener, each
+  // bound to its clients by its own HMAC key. Non-empty selects the
+  // hybrid-server form, which requires an empty up and down. No default.
+  repeated UpQueue up_queues = 16;
+
+  // Hybrid client: HMAC key authenticating the bind token of the download
+  // stream; must equal the hmac_key of the server's up_queues entry for this
+  // client's up queue. No default; required in the hybrid-client form.
+  string hmac_key = 17;
+
+  // Hybrid client: URL path prefix of the download stream on the vnext host;
+  // "" means "/ymq/".
+  string path = 18;
+
+  // Hybrid client: retransmit timer for unacknowledged uplink frames in
+  // milliseconds, 500..4000; default 2000.
+  int32 ack_timeout_ms = 19;
+
+  // Concurrent long polls kept in flight per queue, 1..10; default 2.
+  int32 pollers = 20;
+
+  // Hybrid client: unacknowledged uplink bytes allowed in flight before the
+  // sender blocks; default 4194304.
+  int32 ack_window_bytes = 21;
+
+  // Idle interval in seconds between PING frames on the download stream; no
+  // frame for three intervals tears the stream down; default 20.
+  int32 stream_keepalive_secs = 22;
+}
+
+// One up queue of a hybrid server, with the key its clients bind with.
+message UpQueue {
+  // Queue reference, same rules as Config.up. No default; required.
+  string queue = 1;
+
+  // HMAC-SHA256 key, at least 16 bytes, that authenticates the bind token of
+  // this queue's clients on the download stream. No default; required.
+  string hmac_key = 2;
+}

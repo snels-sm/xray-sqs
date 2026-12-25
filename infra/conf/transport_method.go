@@ -32,6 +32,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet/tcp"
 	"github.com/xtls/xray-core/transport/internet/websocket"
 	"github.com/xtls/xray-core/transport/internet/xdrive"
+	"github.com/xtls/xray-core/transport/internet/ymq"
 	"golang.org/x/net/http/httpguts"
 	"google.golang.org/protobuf/proto"
 )
@@ -1086,6 +1087,193 @@ func (c *XDriveConfig) Build() (proto.Message, error) {
 		if err := xdrive.ValidateS3Config(config); err != nil {
 			return nil, err
 		}
+	}
+	return config, nil
+}
+
+// YMQUpQueueConfig is one up queue of a hybrid server, with the key its
+// clients bind their download stream with.
+type YMQUpQueueConfig struct {
+	Queue   string `json:"queue"`
+	HmacKey string `json:"hmacKey"`
+}
+
+type YMQConfig struct {
+	Up                  string             `json:"up"`
+	Down                string             `json:"down"`
+	Endpoint            string             `json:"endpoint"`
+	Region              string             `json:"region"`
+	AccessKey           string             `json:"accessKey"`
+	SecretKey           string             `json:"secretKey"`
+	SegmentBytes        int32              `json:"segmentBytes"`
+	FlushIntervalMs     int32              `json:"flushIntervalMs"`
+	SendConcurrency     int32              `json:"sendConcurrency"`
+	ReorderCapBytes     int32              `json:"reorderCapBytes"`
+	GapTimeoutMs        int32              `json:"gapTimeoutMs"`
+	IdleTimeoutSecs     int32              `json:"idleTimeoutSecs"`
+	Compression         string             `json:"compression"`
+	Provision           string             `json:"provision"`
+	RetentionSecs       int64              `json:"retentionSecs"`
+	UpQueues            []YMQUpQueueConfig `json:"upQueues"`
+	HmacKey             string             `json:"hmacKey"`
+	Path                string             `json:"path"`
+	AckTimeoutMs        int32              `json:"ackTimeoutMs"`
+	Pollers             int32              `json:"pollers"`
+	AckWindowBytes      int32              `json:"ackWindowBytes"`
+	StreamKeepaliveSecs int32              `json:"streamKeepaliveSecs"`
+}
+
+// minHmacKeyBytes is the shortest hmacKey accepted: HMAC-SHA256 under 128
+// bits is weak, and the bind token is the only proof that a download stream
+// belongs to a connection.
+const minHmacKeyBytes = 16
+
+// isLoopbackHost tells the one kind of host a plain http:// endpoint may
+// name: a queue emulator on this machine (LocalStack, ElasticMQ), which
+// serves no TLS; everything else is reached over https://.
+func isLoopbackHost(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+// Build implements Buildable. Empty strings and zero numbers are passed through as
+// they are: the getters of the ymq Config own the defaults.
+func (c *YMQConfig) Build() (proto.Message, error) {
+	// Exactly one of the three forms a connection can take.
+	switch {
+	case len(c.UpQueues) > 0 && c.Up == "" && c.Down == "":
+		// Hybrid server: the listener polls one up queue per client and serves
+		// every download stream on the inbound's port.
+	case len(c.UpQueues) > 0:
+		return nil, errors.New(`"upQueues" selects the hybrid server, which takes no "up" or "down"`)
+	case c.Up != "" && c.Down != "":
+		// Queue pair.
+	case c.Up != "" && c.Down == "" && c.HmacKey != "":
+		// Hybrid client: the dialer sends into up and takes the download
+		// stream from the vnext host.
+	case c.Up != "":
+		return nil, errors.New(`"up" without "down" is a hybrid client, which needs "hmacKey"`)
+	case c.Down != "":
+		return nil, errors.New(`ymq needs "up" with "down" for a queue pair`)
+	default:
+		return nil, errors.New(`ymq needs "up" and "down" for a queue pair, "upQueues" for a hybrid server, or "up" with "hmacKey" for a hybrid client`)
+	}
+	if c.HmacKey != "" && len(c.HmacKey) < minHmacKeyBytes {
+		return nil, errors.New(`"hmacKey" must be at least `, minHmacKeyBytes, ` bytes, got `, len(c.HmacKey))
+	}
+	upQueues := make([]*ymq.UpQueue, 0, len(c.UpQueues))
+	for i, q := range c.UpQueues {
+		switch {
+		case q.Queue == "":
+			return nil, errors.New(`upQueues[`, i, `]: "queue" is required`)
+		case q.HmacKey == "":
+			return nil, errors.New(`upQueues[`, i, `]: "hmacKey" is required`)
+		case len(q.HmacKey) < minHmacKeyBytes:
+			return nil, errors.New(`upQueues[`, i, `]: "hmacKey" must be at least `, minHmacKeyBytes, ` bytes, got `, len(q.HmacKey))
+		}
+		upQueues = append(upQueues, &ymq.UpQueue{Queue: q.Queue, HmacKey: q.HmacKey})
+	}
+	if c.Path != "" && !strings.HasPrefix(c.Path, "/") {
+		return nil, errors.New(`"path" must start with "/"`)
+	}
+	switch c.Compression {
+	case "", ymq.CompressionNone, ymq.CompressionFlate:
+	default:
+		return nil, errors.New(`unknown "compression": "`, c.Compression, `", use "none" or "flate"`)
+	}
+	switch c.Provision {
+	case "", ymq.ProvisionEnsure, ymq.ProvisionWarn, ymq.ProvisionOff:
+	default:
+		return nil, errors.New(`unknown "provision": "`, c.Provision, `", use "ensure", "warn" or "off"`)
+	}
+	if c.Endpoint != "" {
+		u, err := url.Parse(c.Endpoint)
+		if err != nil || u.Hostname() == "" || !(u.Scheme == "https" || u.Scheme == "http" && isLoopbackHost(u.Hostname())) {
+			return nil, errors.New(`"endpoint" must be an https:// URL, or http:// to a loopback address`)
+		}
+	}
+	if c.Region != "" && strings.TrimSpace(c.Region) == "" {
+		return nil, errors.New(`"region" must not be blank`)
+	}
+	if c.SegmentBytes < 0 || c.SegmentBytes > ymq.MaxPayload {
+		return nil, errors.New(`"segmentBytes" must be between 1 and `, ymq.MaxPayload, `, or 0 for the default`)
+	}
+	if c.FlushIntervalMs < 0 {
+		return nil, errors.New(`"flushIntervalMs" must not be negative`)
+	}
+	if c.SendConcurrency < 0 {
+		return nil, errors.New(`"sendConcurrency" must be at least 1, or 0 for the default`)
+	}
+	if c.ReorderCapBytes != 0 && c.ReorderCapBytes < ymq.MaxPayload {
+		return nil, errors.New(`"reorderCapBytes" must be at least `, ymq.MaxPayload, `, or 0 for the default`)
+	}
+	if c.GapTimeoutMs < 0 {
+		return nil, errors.New(`"gapTimeoutMs" must be at least 1, or 0 for the default`)
+	}
+	// A gap at or below the poller's long-poll wait would reset healthy
+	// connections on frames that are merely still invisible to the parked
+	// poll loops.
+	if c.GapTimeoutMs != 0 && c.GapTimeoutMs <= ymq.MinGapTimeoutMs {
+		return nil, errors.New(`"gapTimeoutMs" (`, c.GapTimeoutMs, `) must exceed the poller's worst-case wake window: "pollerWaitSeconds" is `, ymq.MinGapTimeoutMs/1000, ` s, so use a value above `, ymq.MinGapTimeoutMs, `, or 0 for the default of `, ymq.DefaultGapTimeoutMs)
+	}
+	if c.IdleTimeoutSecs < 0 {
+		return nil, errors.New(`"idleTimeoutSecs" must be at least 1, or 0 for the default`)
+	}
+	if c.RetentionSecs != 0 && (c.RetentionSecs < 60 || c.RetentionSecs > 1209600) {
+		return nil, errors.New(`"retentionSecs" must be between 60 and 1209600, or 0 for the default`)
+	}
+	if c.AckTimeoutMs != 0 && (c.AckTimeoutMs < ymq.MinAckTimeoutMs || c.AckTimeoutMs > ymq.MaxAckTimeoutMs) {
+		return nil, errors.New(`"ackTimeoutMs" must be between `, ymq.MinAckTimeoutMs, ` and `, ymq.MaxAckTimeoutMs, `, or 0 for the default`)
+	}
+	// A negative or oversized count would panic the poller.
+	if c.Pollers < 0 || c.Pollers > ymq.MaxPollers {
+		return nil, errors.New(`"pollers" must be between 1 and `, ymq.MaxPollers, `, or 0 for the default`)
+	}
+	if c.AckWindowBytes != 0 && c.AckWindowBytes < ymq.MaxPayload {
+		return nil, errors.New(`"ackWindowBytes" must be at least `, ymq.MaxPayload, `, or 0 for the default`)
+	}
+	if c.StreamKeepaliveSecs < 0 {
+		return nil, errors.New(`"streamKeepaliveSecs" must be at least 1, or 0 for the default`)
+	}
+	config := &ymq.Config{
+		Up:                  c.Up,
+		Down:                c.Down,
+		Endpoint:            c.Endpoint,
+		Region:              c.Region,
+		AccessKey:           c.AccessKey,
+		SecretKey:           c.SecretKey,
+		SegmentBytes:        c.SegmentBytes,
+		FlushIntervalMs:     c.FlushIntervalMs,
+		SendConcurrency:     c.SendConcurrency,
+		ReorderCapBytes:     c.ReorderCapBytes,
+		GapTimeoutMs:        c.GapTimeoutMs,
+		IdleTimeoutSecs:     c.IdleTimeoutSecs,
+		Compression:         c.Compression,
+		Provision:           c.Provision,
+		RetentionSecs:       c.RetentionSecs,
+		UpQueues:            upQueues,
+		HmacKey:             c.HmacKey,
+		Path:                c.Path,
+		AckTimeoutMs:        c.AckTimeoutMs,
+		Pollers:             c.Pollers,
+		AckWindowBytes:      c.AckWindowBytes,
+		StreamKeepaliveSecs: c.StreamKeepaliveSecs,
+	}
+	// The cap has to hold every segment the peer can have in flight while a hole
+	// is repaired; GetReorderCapBytesOrDefault raises a lower cap silently, so
+	// an explicit one below it is a mistake, not a setting.
+	if config.ReorderCapBytes != 0 {
+		if required := ymq.ReorderCapFor(config.GetSendConcurrencyOrDefault(), config.GetSegmentBytesOrDefault(), config.GetAckTimeoutMsOrDefault()); config.ReorderCapBytes < required {
+			return nil, errors.New(`"reorderCapBytes" (`, config.ReorderCapBytes, `) is below the `, required, ` bytes the peer can have in flight while a hole is repaired, use at least `, required, ` or 0 for the default`)
+		}
+	}
+	// A hole is repaired after at most MaxRetransmits retransmits, each waiting
+	// ackTimeoutMs; the gap timer must outlast them all.
+	if budget := (ymq.MaxRetransmits + 1) * config.GetAckTimeoutMsOrDefault(); budget > config.GetGapTimeoutMsOrDefault() {
+		return nil, errors.New(`"gapTimeoutMs" (`, config.GetGapTimeoutMsOrDefault(), `) must cover the retransmit budget of "ackTimeoutMs": `, ymq.MaxRetransmits+1, ` x `, config.GetAckTimeoutMsOrDefault(), ` = `, budget, ` ms`)
 	}
 	return config, nil
 }

@@ -5,12 +5,18 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/log"
+	core "github.com/xtls/xray-core/core"
 	. "github.com/xtls/xray-core/infra/conf"
+	"github.com/xtls/xray-core/proxy/vless"
+	"github.com/xtls/xray-core/proxy/vless/outbound"
 	"github.com/xtls/xray-core/transport/internet"
 	finalmaskcustom "github.com/xtls/xray-core/transport/internet/finalmask/header/custom"
 	"github.com/xtls/xray-core/transport/internet/splithttp"
+	"github.com/xtls/xray-core/transport/internet/tls"
 	"github.com/xtls/xray-core/transport/internet/xdrive"
+	"github.com/xtls/xray-core/transport/internet/ymq"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -630,5 +636,428 @@ func TestXDriveXmux(t *testing.T) {
 	}
 	if _, err := config.Build(); err == nil {
 		t.Error("Build accepted maxConnections with maxConcurrency")
+	}
+}
+
+const (
+	ymqStream = `"streamSettings": {"network": "ymq", "ymqSettings": {"up": "https://example.invalid/up", "down": "https://example.invalid/down", "accessKey": "a", "secretKey": "b"}}`
+	ymqVless  = `"protocol": "vless", "settings": {` + xdriveServer + `, ` + xdriveEnc
+)
+
+// ymqBuilt builds a StreamConfig with the given ymqSettings and returns the ymq Config
+// after its real round trip through the typed message.
+func ymqBuilt(t *testing.T, settings string) *ymq.Config {
+	t.Helper()
+	config := new(StreamConfig)
+	if err := json.Unmarshal([]byte(`{"method": "ymq", "ymqSettings": `+settings+`}`), config); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	built, err := config.Build()
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	return ymqOf(t, built)
+}
+
+// ymqOf returns the ymq settings of a built stream config after their real
+// round trip through the typed message.
+func ymqOf(t *testing.T, built *internet.StreamConfig) *ymq.Config {
+	t.Helper()
+	if built.ProtocolName != "ymq" {
+		t.Fatalf("ProtocolName is %q, want %q", built.ProtocolName, "ymq")
+	}
+	if len(built.TransportSettings) != 1 || built.TransportSettings[0].ProtocolName != "ymq" {
+		t.Fatalf("TransportSettings is %v, want a single ymq entry", built.TransportSettings)
+	}
+	s, err := built.TransportSettings[0].Settings.GetInstance()
+	if err != nil {
+		t.Fatalf("GetInstance: %v", err)
+	}
+	return s.(*ymq.Config)
+}
+
+func TestYMQStreamConfig(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		settings string
+		want     *ymq.Config
+	}{
+		{
+			"queue pair",
+			`{"up": "https://example.invalid/up", "down": "test-queue-down", "endpoint": "https://message-queue.api.cloud.yandex.net", "region": "ru-central1", "accessKey": "a", "secretKey": "b", "segmentBytes": 65536, "flushIntervalMs": 50, "sendConcurrency": 2, "reorderCapBytes": 4194304, "gapTimeoutMs": 30000, "idleTimeoutSecs": 60, "compression": "flate", "provision": "warn", "retentionSecs": 3600}`,
+			&ymq.Config{
+				Up:              "https://example.invalid/up",
+				Down:            "test-queue-down",
+				Endpoint:        "https://message-queue.api.cloud.yandex.net",
+				Region:          "ru-central1",
+				AccessKey:       "a",
+				SecretKey:       "b",
+				SegmentBytes:    65536,
+				FlushIntervalMs: 50,
+				SendConcurrency: 2,
+				ReorderCapBytes: 4194304,
+				GapTimeoutMs:    30000,
+				IdleTimeoutSecs: 60,
+				Compression:     "flate",
+				Provision:       "warn",
+				RetentionSecs:   3600,
+			},
+		},
+		{
+			"hybrid server",
+			`{"upQueues": [{"queue": "https://example.invalid/up-1", "hmacKey": "0123456789abcdef0123456789abcdef"}, {"queue": "client-2", "hmacKey": "fedcba9876543210fedcba9876543210"}], "region": "ru-central1", "accessKey": "a", "secretKey": "b", "segmentBytes": 65536, "sendConcurrency": 2, "reorderCapBytes": 2097152, "pollers": 3, "ackTimeoutMs": 1000, "provision": "warn"}`,
+			&ymq.Config{
+				UpQueues:        []*ymq.UpQueue{{Queue: "https://example.invalid/up-1", HmacKey: "0123456789abcdef0123456789abcdef"}, {Queue: "client-2", HmacKey: "fedcba9876543210fedcba9876543210"}},
+				Region:          "ru-central1",
+				AccessKey:       "a",
+				SecretKey:       "b",
+				SegmentBytes:    65536,
+				SendConcurrency: 2,
+				ReorderCapBytes: 2097152,
+				AckTimeoutMs:    1000,
+				Pollers:         3,
+				Provision:       "warn",
+			},
+		},
+		{
+			"hybrid client",
+			`{"up": "client-2", "hmacKey": "fedcba9876543210fedcba9876543210", "path": "/stream/", "region": "ru-central1", "accessKey": "a", "secretKey": "b", "segmentBytes": 65536, "sendConcurrency": 2, "reorderCapBytes": 4194304, "ackTimeoutMs": 3000, "pollers": 1, "ackWindowBytes": 8388608, "streamKeepaliveSecs": 30, "provision": "off"}`,
+			&ymq.Config{
+				Up:                  "client-2",
+				HmacKey:             "fedcba9876543210fedcba9876543210",
+				Path:                "/stream/",
+				Region:              "ru-central1",
+				AccessKey:           "a",
+				SecretKey:           "b",
+				SegmentBytes:        65536,
+				SendConcurrency:     2,
+				ReorderCapBytes:     4194304,
+				AckTimeoutMs:        3000,
+				Pollers:             1,
+				AckWindowBytes:      8388608,
+				StreamKeepaliveSecs: 30,
+				Provision:           "off",
+			},
+		},
+	} {
+		if got := ymqBuilt(t, c.settings); !proto.Equal(got, c.want) {
+			t.Errorf("%s: built %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// zero values reach the proto Config as zero, so the defaults live only in its getters
+func TestYMQStreamConfigDefaults(t *testing.T) {
+	got := ymqBuilt(t, `{"up": "https://example.invalid/up", "down": "https://example.invalid/down", "compression": "none", "provision": "ensure"}`)
+	if want := (&ymq.Config{Up: "https://example.invalid/up", Down: "https://example.invalid/down", Compression: "none", Provision: "ensure"}); !proto.Equal(got, want) {
+		t.Errorf("built %v, want %v", got, want)
+	}
+	for _, c := range []struct {
+		name string
+		got  int64
+		want int64
+	}{
+		{"segmentBytes", int64(got.SegmentBytes), 0},
+		{"flushIntervalMs", int64(got.FlushIntervalMs), 0},
+		{"sendConcurrency", int64(got.SendConcurrency), 0},
+		{"reorderCapBytes", int64(got.ReorderCapBytes), 0},
+		{"gapTimeoutMs", int64(got.GapTimeoutMs), 0},
+		{"idleTimeoutSecs", int64(got.IdleTimeoutSecs), 0},
+		{"retentionSecs", got.RetentionSecs, 0},
+		{"ackTimeoutMs", int64(got.AckTimeoutMs), 0},
+		{"pollers", int64(got.Pollers), 0},
+		{"ackWindowBytes", int64(got.AckWindowBytes), 0},
+		{"streamKeepaliveSecs", int64(got.StreamKeepaliveSecs), 0},
+		{"SegmentBytesOrDefault", int64(got.GetSegmentBytesOrDefault()), int64(ymq.DefaultSegmentBytes)},
+		{"FlushIntervalMsOrDefault", int64(got.GetFlushIntervalMsOrDefault()), int64(ymq.DefaultFlushIntervalMs)},
+		{"SendConcurrencyOrDefault", int64(got.GetSendConcurrencyOrDefault()), int64(ymq.DefaultSendConcurrency)},
+		{"ReorderCapBytesOrDefault", int64(got.GetReorderCapBytesOrDefault()), int64(ymq.DefaultReorderCapBytes)},
+		{"GapTimeoutMsOrDefault", int64(got.GetGapTimeoutMsOrDefault()), int64(ymq.DefaultGapTimeoutMs)},
+		{"IdleTimeoutSecsOrDefault", int64(got.GetIdleTimeoutSecsOrDefault()), int64(ymq.DefaultIdleTimeoutSecs)},
+		{"RetentionSecsOrDefault", got.GetRetentionSecsOrDefault(), ymq.DefaultRetentionSecs},
+		{"AckTimeoutMsOrDefault", int64(got.GetAckTimeoutMsOrDefault()), int64(ymq.DefaultAckTimeoutMs)},
+		{"PollersOrDefault", int64(got.GetPollersOrDefault()), int64(ymq.DefaultPollers)},
+		{"AckWindowBytesOrDefault", int64(got.GetAckWindowBytesOrDefault()), int64(ymq.DefaultAckWindowBytes)},
+		{"StreamKeepaliveSecsOrDefault", int64(got.GetStreamKeepaliveSecsOrDefault()), int64(ymq.DefaultStreamKeepaliveSecs)},
+	} {
+		if c.got != c.want {
+			t.Errorf("%s is %d, want %d", c.name, c.got, c.want)
+		}
+	}
+	if got.GetCompressionOrDefault() != ymq.CompressionNone || got.GetProvisionOrDefault() != ymq.ProvisionEnsure {
+		t.Errorf("compression/provision default is %q/%q, want %q/%q", got.GetCompressionOrDefault(), got.GetProvisionOrDefault(), ymq.CompressionNone, ymq.ProvisionEnsure)
+	}
+
+	// "compression" and "provision" may be omitted altogether, the result is the same
+	bare := ymqBuilt(t, `{"up": "https://example.invalid/up", "down": "https://example.invalid/down"}`)
+	if want := (&ymq.Config{Up: "https://example.invalid/up", Down: "https://example.invalid/down"}); !proto.Equal(bare, want) {
+		t.Errorf("built %v, want %v", bare, want)
+	}
+	if bare.GetCompressionOrDefault() != ymq.CompressionNone || bare.GetProvisionOrDefault() != ymq.ProvisionEnsure {
+		t.Errorf("omitted compression/provision default is %q/%q, want %q/%q", bare.GetCompressionOrDefault(), bare.GetProvisionOrDefault(), ymq.CompressionNone, ymq.ProvisionEnsure)
+	}
+
+	// a hybrid client with only its required fields: its path defaults too
+	client := ymqBuilt(t, `{"up": "https://example.invalid/up-1", "hmacKey": "0123456789abcdef0123456789abcdef"}`)
+	if want := (&ymq.Config{Up: "https://example.invalid/up-1", HmacKey: "0123456789abcdef0123456789abcdef"}); !proto.Equal(client, want) {
+		t.Errorf("built %v, want %v", client, want)
+	}
+	if client.Path != "" || client.GetPathOrDefault() != ymq.DefaultPath {
+		t.Errorf("path is %q, default %q, want %q", client.Path, client.GetPathOrDefault(), ymq.DefaultPath)
+	}
+}
+
+func TestYMQOutboundConfig(t *testing.T) {
+	build := func(s string) (proto.Message, error) {
+		c := new(OutboundDetourConfig)
+		if err := json.Unmarshal([]byte(s), c); err != nil {
+			return nil, err
+		}
+		built, err := c.Build()
+		if err != nil {
+			return nil, err
+		}
+		return built.ProxySettings.GetInstance()
+	}
+	for _, input := range []string{
+		`{` + ymqVless + `}, ` + ymqStream + `}`,
+		`{` + ymqVless + `, "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`,
+		`{` + ymqVless + `, "multiplex": {"concurrency": 8, "xudpConcurrency": 8, "xudpProxyUDP443": "allow"}}, ` + ymqStream + `}`,
+		`{` + ymqVless + `, "reverse": {"tag": "r"}}, ` + ymqStream + `}`,
+		`{"protocol": "vless", "settings": {"address": "127.0.0.1", "port": 443, ` + xdriveID + `, ` + xdriveEnc + `, "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`,
+	} {
+		if _, err := build(input); err != nil {
+			t.Errorf("%s: %v", input, err)
+		}
+	}
+	// without "multiplex" every connection gets native multiplex, like on xdrive
+	for _, c := range []struct {
+		input string
+		want  *vless.Multiplex
+	}{
+		{`{` + ymqVless + `}, ` + ymqStream + `}`, &vless.Multiplex{Concurrency: 128}},
+		{`{` + ymqVless + `, "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`, &vless.Multiplex{Concurrency: 8, XudpProxyUDP443: "reject"}},
+	} {
+		ts, err := build(c.input)
+		if err != nil {
+			t.Errorf("%s: %v", c.input, err)
+			continue
+		}
+		if got := ts.(*outbound.Config).Multiplex; !proto.Equal(got, c.want) {
+			t.Errorf("%s: multiplex is %v, want %v", c.input, got, c.want)
+		}
+	}
+	// a hybrid client sends into its up queue and takes the download stream from the vnext host
+	c := new(OutboundDetourConfig)
+	if err := json.Unmarshal([]byte(`{`+ymqVless+`}, "streamSettings": {"network": "ymq", "security": "tls", "tlsSettings": {"serverName": "cdn.example.com"}, "ymqSettings": {"up": "client-2", "hmacKey": "fedcba9876543210fedcba9876543210", "path": "/stream/", "provision": "off"}}}`), c); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	built, err := c.Build()
+	if err != nil {
+		t.Fatalf("hybrid client: Build: %v", err)
+	}
+	sender, err := built.SenderSettings.GetInstance()
+	if err != nil {
+		t.Fatalf("SenderSettings: %v", err)
+	}
+	ss := sender.(*proxyman.SenderConfig).StreamSettings
+	if len(ss.SecuritySettings) != 1 {
+		t.Fatalf("hybrid client: SecuritySettings is %v, want one entry", ss.SecuritySettings)
+	}
+	security, err := ss.SecuritySettings[0].GetInstance()
+	if err != nil {
+		t.Fatalf("hybrid client: SecuritySettings: %v", err)
+	}
+	if _, ok := security.(*tls.Config); !ok {
+		t.Errorf("hybrid client: security settings are %T, want *tls.Config", security)
+	}
+	want := &ymq.Config{Up: "client-2", HmacKey: "fedcba9876543210fedcba9876543210", Path: "/stream/", Provision: "off"}
+	if got := ymqOf(t, ss); !proto.Equal(got, want) {
+		t.Errorf("hybrid client: ymq settings %v, want %v", got, want)
+	}
+	for _, c := range []struct{ input, err string }{
+		{`{"protocol": "vless", "settings": {"address": "127.0.0.1", "port": 443, ` + xdriveID + `, "encryption": "none", "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`, `"encryption"`},
+		{`{` + ymqVless + `, "multiplex": {"concurrency": 8, "xudpProxyUDP443": "skip"}}, ` + ymqStream + `}`, `"xudpProxyUDP443":"skip"`},
+		{`{` + ymqVless + `, "testpre": 1, "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`, `"testpre"`},
+		{`{"protocol": "vmess", "settings": {` + xdriveServer + `}, ` + ymqStream + `, "mux": {"enabled": true}}`, "VLESS"},
+		{`{"protocol": "trojan", "settings": {"address": "example.com", "port": 443, "password": "p"}, ` + ymqStream + `, "mux": {"enabled": true}}`, "VLESS"},
+		{`{"protocol": "freedom", ` + ymqStream + `}`, "VLESS"},
+	} {
+		if _, err := build(c.input); err == nil || !strings.Contains(err.Error(), "ymq transport") || !strings.Contains(err.Error(), c.err) {
+			t.Errorf("expected a ymq error about %s for %s, got %v", c.err, c.input, err)
+		}
+	}
+}
+
+func TestYMQInboundConfig(t *testing.T) {
+	build := func(s string) (*core.InboundHandlerConfig, error) {
+		c := new(InboundDetourConfig)
+		if err := json.Unmarshal([]byte(s), c); err != nil {
+			return nil, err
+		}
+		return c.Build()
+	}
+	const ymqHybridServer = `"upQueues": [{"queue": "https://example.invalid/up-1", "hmacKey": "0123456789abcdef0123456789abcdef"}, {"queue": "client-2", "hmacKey": "fedcba9876543210fedcba9876543210"}], "region": "ru-central1", "accessKey": "a", "secretKey": "b"`
+	const ymqHybridServerTLS = `"streamSettings": {"network": "ymq", "security": "tls", "tlsSettings": {"serverName": "cdn.example.com"}, "ymqSettings": {` + ymqHybridServer + `}}`
+	const ymqVlessInbound = `"protocol": "vless", "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `}`
+	// the download stream is warned about when it listens in clear where it can be reached from off the machine
+	var lines logLines
+	log.RegisterHandler(&lines)
+	for _, c := range []struct {
+		input string
+		warn  bool
+	}{
+		{`{` + ymqVlessInbound + `, "listen": "127.0.0.1", "port": 443, ` + ymqStream + `}`, false},
+		// the hybrid server: one port polls every up queue and serves every download stream
+		{`{` + ymqVlessInbound + `, "listen": "127.0.0.1", "port": 443, ` + ymqHybridServerTLS + `}`, false},
+		{`{` + ymqVlessInbound + `, "listen": "203.0.113.1", "port": 443, ` + ymqHybridServerTLS + `}`, false},
+		{`{"protocol": "vless", "listen": "localhost", "port": 443, "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `}, "streamSettings": {"network": "ymq", "ymqSettings": {` + ymqHybridServer + `}}}`, false},
+		// without TLS it is meant to sit behind a CDN origin or reverse proxy on a public address, and that is warned about
+		{`{"protocol": "vless", "listen": "203.0.113.1", "port": 443, "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `}, "streamSettings": {"network": "ymq", "ymqSettings": {` + ymqHybridServer + `}}}`, true},
+		{`{"protocol": "vless", "port": 443, "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `}, "streamSettings": {"network": "ymq", "ymqSettings": {` + ymqHybridServer + `}}}`, true},
+	} {
+		lines = nil
+		if _, err := build(c.input); err != nil {
+			t.Errorf("%s: %v", c.input, err)
+		}
+		warned := false
+		for _, line := range lines {
+			warned = warned || strings.HasPrefix(line, "[Warning]") && strings.Contains(line, "hybrid download stream")
+		}
+		if warned != c.warn {
+			t.Errorf("%s: warned %v, want %v", c.input, warned, c.warn)
+		}
+	}
+	// the hybrid server's two up queues reach the receiver's ymq settings
+	built, err := build(`{"protocol": "vless", "listen": "127.0.0.1", "port": 443, "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `}, ` + ymqHybridServerTLS + `}`)
+	if err != nil {
+		t.Fatalf("hybrid server: Build: %v", err)
+	}
+	receiver, err := built.ReceiverSettings.GetInstance()
+	if err != nil {
+		t.Fatalf("ReceiverSettings: %v", err)
+	}
+	ss := receiver.(*proxyman.ReceiverConfig).StreamSettings
+	want := &ymq.Config{
+		UpQueues:  []*ymq.UpQueue{{Queue: "https://example.invalid/up-1", HmacKey: "0123456789abcdef0123456789abcdef"}, {Queue: "client-2", HmacKey: "fedcba9876543210fedcba9876543210"}},
+		Region:    "ru-central1",
+		AccessKey: "a",
+		SecretKey: "b",
+	}
+	if got := ymqOf(t, ss); !proto.Equal(got, want) {
+		t.Errorf("hybrid server: ymq settings %v, want %v", got, want)
+	}
+	for _, c := range []struct{ input, err string }{
+		{`{"protocol": "vless", "listen": "127.0.0.1", "port": 443, "settings": {"clients": [{` + xdriveID + `}], "decryption": "none"}, ` + ymqStream + `}`, `"decryption"`},
+		{`{"protocol": "vless", "listen": "127.0.0.1", "port": 443, "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `, "flow": "xtls-rprx-vision"}, ` + ymqStream + `}`, `"flow"`},
+		{`{"protocol": "vless", "listen": "127.0.0.1", "port": 443, "settings": {"clients": [{` + xdriveID + `, "flow": "xtls-rprx-vision"}], ` + xdriveDec + `}, ` + ymqStream + `}`, `"flow"`},
+		{`{"protocol": "vmess", "listen": "127.0.0.1", "port": 443, "settings": {"clients": [{` + xdriveID + `}]}, ` + ymqStream + `}`, "VLESS"},
+		{`{"protocol": "vless", "listen": "127.0.0.1", "port": "10800-10803", "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `}, ` + ymqStream + `}`, "one port"},
+		{`{"protocol": "vless", "listen": "127.0.0.1", "port": "10800-10803", "settings": {"clients": [{` + xdriveID + `}], ` + xdriveDec + `}, "streamSettings": {"network": "ymq", "ymqSettings": {` + ymqHybridServer + `}}}`, "one port"},
+	} {
+		if _, err := build(c.input); err == nil || !strings.Contains(err.Error(), "ymq transport") || !strings.Contains(err.Error(), c.err) {
+			t.Errorf("expected a ymq error about %s for %s, got %v", c.err, c.input, err)
+		}
+	}
+}
+
+func TestYMQValidationErrors(t *testing.T) {
+	outboundConfig := func(s string) error {
+		c := new(OutboundDetourConfig)
+		if err := json.Unmarshal([]byte(s), c); err != nil {
+			return err
+		}
+		_, err := c.Build()
+		return err
+	}
+	for _, c := range []struct{ input, err string }{
+		{`{"protocol": "vless", "settings": {` + xdriveServer + `, ` + xdriveEnc + `, "flow": "xtls-rprx-vision", "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`, `"flow"`},
+		{`{"protocol": "vless", "settings": {` + xdriveServer + `, "encryption": "none", "multiplex": {"concurrency": 8}}, ` + ymqStream + `}`, `"encryption"`},
+	} {
+		if err := outboundConfig(c.input); err == nil || !strings.Contains(err.Error(), "ymq transport") || !strings.Contains(err.Error(), c.err) {
+			t.Errorf("expected a ymq error about %s for %s, got %v", c.err, c.input, err)
+		}
+	}
+	for _, c := range []struct{ settings, err string }{
+		{`{"up": "u", "down": "d", "compression": "zstd"}`, `unknown "compression": "zstd"`},
+		{`{"up": "u", "down": "d", "provision": "yolo"}`, `unknown "provision": "yolo"`},
+		{`{"up": "u", "down": "d", "segmentBytes": 300000}`, `"segmentBytes"`},
+		{`{"up": "u", "down": "d", "segmentBytes": -1}`, `"segmentBytes"`},
+		{`{"up": "u"}`, `"down"`},
+		{`{"down": "d"}`, `"up"`},
+		{`{"up": "u", "down": "d", "endpoint": "http://message-queue.api.cloud.yandex.net"}`, `"endpoint"`},
+		{`{"up": "u", "down": "d", "endpoint": "http://example.com"}`, `"endpoint"`},
+		{`{"up": "u", "down": "d", "endpoint": "message-queue.api.cloud.yandex.net"}`, `"endpoint"`},
+		{`{"up": "u", "down": "d", "region": "  "}`, `"region"`},
+		{`{"up": "u", "down": "d", "flushIntervalMs": -1}`, `"flushIntervalMs"`},
+		{`{"up": "u", "down": "d", "sendConcurrency": -1}`, `"sendConcurrency"`},
+		{`{"up": "u", "down": "d", "reorderCapBytes": 1000}`, `"reorderCapBytes"`},
+		{`{"up": "u", "down": "d", "gapTimeoutMs": -1}`, `"gapTimeoutMs"`},
+		{`{"up": "u", "down": "d", "gapTimeoutMs": 5000}`, `"gapTimeoutMs" (5000) must exceed the poller's worst-case wake window: "pollerWaitSeconds" is 20 s`},
+		{`{"up": "u", "down": "d", "gapTimeoutMs": 20000}`, `"pollerWaitSeconds" is 20 s`},
+		{`{"up": "u", "down": "d", "idleTimeoutSecs": -1}`, `"idleTimeoutSecs"`},
+		{`{"up": "u", "down": "d", "retentionSecs": 30}`, `"retentionSecs"`},
+		{`{"up": "u", "down": "d", "retentionSecs": 1209601}`, `"retentionSecs"`},
+		// exactly one form: a pair or a hybrid client carrying upQueues is rejected
+		{`{"up": "u", "down": "d", "upQueues": [{"queue": "q", "hmacKey": "0123456789abcdef"}]}`, `"upQueues" selects the hybrid server, which takes no "up" or "down"`},
+		{`{"up": "u", "upQueues": [{"queue": "q", "hmacKey": "0123456789abcdef"}]}`, `"upQueues" selects the hybrid server`},
+		{`{"down": "d", "upQueues": [{"queue": "q", "hmacKey": "0123456789abcdef"}]}`, `"upQueues" selects the hybrid server`},
+		{`{"up": "u", "hmacKey": "0123456789abcdef", "upQueues": [{"queue": "q", "hmacKey": "0123456789abcdef"}]}`, `"upQueues" selects the hybrid server`},
+		{`{"hmacKey": "0123456789abcdef"}`, `ymq needs "up" and "down" for a queue pair, "upQueues" for a hybrid server, or "up" with "hmacKey" for a hybrid client`},
+		{`{"up": "u", "hmacKey": "12345678"}`, `"hmacKey" must be at least 16 bytes, got 8`},
+		{`{"up": "u", "down": "d", "hmacKey": "12345678"}`, `"hmacKey" must be at least 16 bytes, got 8`},
+		{`{"upQueues": [{"queue": "q", "hmacKey": "12345678"}]}`, `upQueues[0]: "hmacKey" must be at least 16 bytes, got 8`},
+		{`{"upQueues": [{"queue": "q", "hmacKey": "0123456789abcdef"}, {"queue": "q", "hmacKey": "short"}]}`, `upQueues[1]: "hmacKey" must be at least 16 bytes, got 5`},
+		{`{"upQueues": [{"hmacKey": "0123456789abcdef"}]}`, `upQueues[0]: "queue" is required`},
+		{`{"upQueues": [{"queue": "q"}]}`, `upQueues[0]: "hmacKey" is required`},
+		{`{"up": "u", "hmacKey": "0123456789abcdef", "path": "ymq"}`, `"path" must start with "/"`},
+		{`{"up": "u", "down": "d", "ackTimeoutMs": 100}`, `"ackTimeoutMs"`},
+		{`{"up": "u", "down": "d", "ackTimeoutMs": 5000}`, `"ackTimeoutMs"`},
+		// 22000 passes the poller window rule, but 6 x 4000 ms of retransmits outlast it
+		{`{"up": "u", "down": "d", "gapTimeoutMs": 22000, "ackTimeoutMs": 4000}`, `"gapTimeoutMs" (22000) must cover the retransmit budget of "ackTimeoutMs": 6 x 4000 = 24000 ms`},
+		{`{"up": "u", "down": "d", "pollers": -1}`, `"pollers"`},
+		{`{"up": "u", "down": "d", "pollers": 11}`, `"pollers"`},
+		{`{"upQueues": [{"queue": "q", "hmacKey": "0123456789abcdef"}], "pollers": 11}`, `"pollers"`},
+		{`{"up": "u", "hmacKey": "0123456789abcdef", "ackWindowBytes": 1000}`, `"ackWindowBytes"`},
+		{`{"up": "u", "down": "d", "ackWindowBytes": -1}`, `"ackWindowBytes"`},
+		{`{"up": "u", "hmacKey": "0123456789abcdef", "streamKeepaliveSecs": -1}`, `"streamKeepaliveSecs"`},
+		// with the defaults the peer has 10 batches x 4 segments of 196576 bytes in flight
+		{`{"up": "u", "down": "d", "reorderCapBytes": 1048576}`, `"reorderCapBytes" (1048576) is below the 7863040 bytes the peer can have in flight while a hole is repaired, use at least 7863040 or 0 for the default`},
+		{`{"up": "u", "down": "d", "reorderCapBytes": 196576}`, `use at least 7863040`},
+		// a fat sender outruns the default cap: 17 batches x 8 x 65536
+		{`{"up": "u", "down": "d", "reorderCapBytes": 8388608, "segmentBytes": 65536, "sendConcurrency": 8, "ackTimeoutMs": 4000}`, `use at least 8912896`},
+	} {
+		config := new(StreamConfig)
+		if err := json.Unmarshal([]byte(`{"method": "ymq", "ymqSettings": `+c.settings+`}`), config); err != nil {
+			t.Errorf("%s: Unmarshal: %v", c.settings, err)
+			continue
+		}
+		_, err := config.Build()
+		if err == nil || !strings.Contains(err.Error(), "Failed to build YMQ config.") || !strings.Contains(err.Error(), c.err) {
+			t.Errorf("expected a YMQ config error about %s for %s, got %v", c.err, c.settings, err)
+		}
+	}
+	// the lower bounds are exclusive only for zero, the values around them are accepted
+	for _, settings := range []string{
+		`{"up": "u", "down": "d", "segmentBytes": 1}`,
+		`{"up": "u", "down": "d", "segmentBytes": 196576}`,
+		// one segment per batch: the smallest cap that holds the peer's flight
+		`{"up": "u", "down": "d", "segmentBytes": 1, "reorderCapBytes": 196576}`,
+		`{"up": "u", "down": "d", "reorderCapBytes": 7863040}`,
+		`{"up": "u", "down": "d", "reorderCapBytes": 8388608, "segmentBytes": 65536, "sendConcurrency": 4, "ackTimeoutMs": 4000}`,
+		`{"up": "u", "down": "d", "sendConcurrency": 1, "gapTimeoutMs": 30000, "idleTimeoutSecs": 1, "flushIntervalMs": 0}`,
+		`{"up": "u", "down": "d", "ackTimeoutMs": 500}`,
+		`{"up": "u", "down": "d", "ackTimeoutMs": 4000}`,
+		`{"up": "u", "down": "d", "gapTimeoutMs": 22000, "ackTimeoutMs": 3500}`,
+		`{"up": "u", "down": "d", "pollers": 1, "ackWindowBytes": 196576, "streamKeepaliveSecs": 1}`,
+		`{"up": "u", "down": "d", "pollers": 10}`,
+		`{"up": "u", "hmacKey": "0123456789abcdef", "path": "/"}`,
+		`{"upQueues": [{"queue": "q", "hmacKey": "0123456789abcdef"}], "pollers": 3}`,
+		`{"up": "u", "down": "d", "retentionSecs": 60}`,
+		`{"up": "u", "down": "d", "retentionSecs": 1209600}`,
+		`{"up": "u", "down": "d", "compression": "none", "provision": "off"}`,
+		`{"up": "u", "down": "d", "endpoint": "http://127.0.0.1:4566"}`,
+	} {
+		ymqBuilt(t, settings)
 	}
 }
