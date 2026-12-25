@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,6 +22,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
+
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/transport/internet"
+	xtls "github.com/xtls/xray-core/transport/internet/tls"
 )
 
 func TestClient(t *testing.T) {
@@ -604,4 +609,57 @@ func TestLiveProbe(t *testing.T) {
 		t.Fatalf("live ReceiveMessage failed: %v", err)
 	}
 	t.Logf("live probe: long poll answered, %d message(s) received", len(msgs))
+}
+
+// TestQueueClientStreamTLS builds the queue client the way the hybrid dial
+// does, from the outbound's stream settings under security tls, against an
+// httptest TLS server whose certificate names its own host, trusted through
+// a certificate of the same settings. The stream's peer is another host:
+// its server name, its pinned certificate hashes and the fronting
+// destination must not reach the queue connection, which verifies the
+// service under the service's own name, so SendMessage succeeds. The
+// settings handed in are not modified.
+func TestQueueClientStreamTLS(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-amz-json-1.0")
+		var in struct {
+			QueueUrl    string `json:"QueueUrl"`
+			MessageBody string `json:"MessageBody"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		sum := md5.Sum([]byte(in.MessageBody))
+		_ = json.NewEncoder(w).Encode(map[string]string{"MessageId": "id", "MD5OfMessageBody": hex.EncodeToString(sum[:])})
+	}))
+	defer srv.Close()
+	ca := &xtls.Certificate{
+		Certificate: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw}),
+		Usage:       xtls.Certificate_AUTHORITY_VERIFY,
+	}
+	sock := &internet.SocketConfig{Mark: 33}
+	fronting := xnet.TCPDestination(xnet.LocalHostIP, 1)
+	wrongPin := [][]byte{make([]byte, 32)}
+	for _, tc := range []struct {
+		name string
+		tls  *xtls.Config
+		dest *xnet.Destination
+	}{
+		{"server name of the stream's host", &xtls.Config{ServerName: "cdn.example.org", Certificate: []*xtls.Certificate{ca}}, nil},
+		{"pin of the stream's host", &xtls.Config{PinnedPeerCertSha256: wrongPin, Certificate: []*xtls.Certificate{ca}}, nil},
+		{"fronting destination of the stream", &xtls.Config{Certificate: []*xtls.Certificate{ca}}, &fronting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ss := &internet.MemoryStreamConfig{Destination: tc.dest, SecurityType: "tls", SecuritySettings: tc.tls, SocketSettings: sock}
+			name, pins := tc.tls.ServerName, len(tc.tls.PinnedPeerCertSha256)
+			q, err := NewQueueClient(context.Background(), ClientConfig{Endpoint: srv.URL, AccessKey: "ak", SecretKey: "sk"}, ss)
+			if err != nil {
+				t.Fatalf("NewQueueClient: %v", err)
+			}
+			if err := q.SendMessage(context.Background(), srv.URL+"/q", "body"); err != nil {
+				t.Fatalf("SendMessage under the stream's peer identity: %v", err)
+			}
+			if tc.tls.ServerName != name || len(tc.tls.PinnedPeerCertSha256) != pins || ss.Destination != tc.dest {
+				t.Errorf("the settings handed in were modified: ServerName %q, %d pin(s), Destination %v", tc.tls.ServerName, len(tc.tls.PinnedPeerCertSha256), ss.Destination)
+			}
+		})
+	}
 }

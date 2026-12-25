@@ -19,7 +19,9 @@ import (
 
 	"github.com/xtls/xray-core/common/errors"
 	"github.com/xtls/xray-core/transport/internet"
+	xtls "github.com/xtls/xray-core/transport/internet/tls"
 	"github.com/xtls/xray-core/transport/internet/xdrive"
+	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -139,11 +141,8 @@ func newSqsQueue(ctx context.Context, cfg ClientConfig, streamSettings *internet
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if streamSettings == nil {
-		streamSettings = &internet.MemoryStreamConfig{}
-	}
 	h1Hosts := new(sync.Map)
-	httpClient := xdrive.NewServiceClient(ctx, h1Hosts, streamSettings, ymqStall, ymqMaxConns)
+	httpClient := xdrive.NewServiceClient(ctx, h1Hosts, serviceSettings(streamSettings), ymqStall, ymqMaxConns)
 	client := sqs.New(sqs.Options{
 		Region:       cfg.Region,
 		BaseEndpoint: aws.String(cfg.Endpoint),
@@ -151,6 +150,34 @@ func newSqsQueue(ctx context.Context, cfg ClientConfig, streamSettings *internet
 		HTTPClient:   httpClient,
 	})
 	return &sqsQueue{client: client, httpClient: httpClient}, nil
+}
+
+// serviceSettings returns the stream settings the queue client is built
+// from: a copy of ss that keeps how to dial and drops who the stream's peer
+// is. The socket options, the uTLS fingerprint, the ALPN list, the TLS
+// versions and cipher suites, an explicit allowInsecure, the CA certificates
+// of the settings and the final mask stay, so a queue service behind a
+// private CA or a mark keeps working as in the pair mode; the TLS server
+// name, the pinned certificate hashes, the verify-by-name list and the
+// fronting destination go, because they name the host the download stream
+// goes to (a hybrid client's CDN) while the queue service verifies under
+// its own name: a request verified under the CDN's name fails the service's
+// certificate. ss itself is not modified; nil gives an empty value, as the
+// service client dereferences the settings.
+func serviceSettings(ss *internet.MemoryStreamConfig) *internet.MemoryStreamConfig {
+	if ss == nil {
+		return &internet.MemoryStreamConfig{}
+	}
+	ret := *ss
+	ret.Destination = nil
+	if c, ok := ss.SecuritySettings.(*xtls.Config); ok && c != nil {
+		cc := proto.Clone(c).(*xtls.Config)
+		cc.ServerName = ""
+		cc.PinnedPeerCertSha256 = nil
+		cc.VerifyPeerCertByName = nil
+		ret.SecuritySettings = cc
+	}
+	return &ret
 }
 
 // sqsQueue is the QueueClient backed by the SQS-compatible API of Yandex
