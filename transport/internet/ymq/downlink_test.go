@@ -661,6 +661,227 @@ func TestDownlinkKeepalivePing(t *testing.T) {
 	}
 }
 
+// fakeTimers is the downlink tests' timer source on the fake clock, where
+// production has time.AfterFunc: AfterFunc registers f with a deadline on
+// the clock, Reset moves the deadline, Stop clears it, and Advance moves
+// the clock forward stopping at the deadline of every armed timer on the
+// way to run its function there, synchronously — so a function that re-arms
+// itself for a time still within the step runs again before Advance returns,
+// as a stream's PINGs follow one another.
+type fakeTimers struct {
+	clk  *fakeClock
+	mu   sync.Mutex
+	next int
+	all  map[int]*fakeTimer
+}
+
+type fakeTimer struct {
+	src      *fakeTimers
+	id       int
+	deadline time.Time // on clk; zero while stopped, and after a fire until re-armed
+	f        func()
+}
+
+func newFakeTimers() *fakeTimers {
+	return &fakeTimers{clk: newFakeClock(), all: map[int]*fakeTimer{}}
+}
+
+func (s *fakeTimers) afterFunc(d time.Duration, f func()) afterFuncTimer {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.next++
+	t := &fakeTimer{src: s, id: s.next, deadline: s.clk.Now().Add(d), f: f}
+	s.all[t.id] = t
+	return t
+}
+
+func (t *fakeTimer) Reset(d time.Duration) bool {
+	t.src.mu.Lock()
+	defer t.src.mu.Unlock()
+	armed := !t.deadline.IsZero()
+	t.deadline = t.src.clk.Now().Add(d)
+	return armed
+}
+
+func (t *fakeTimer) Stop() bool {
+	t.src.mu.Lock()
+	defer t.src.mu.Unlock()
+	armed := !t.deadline.IsZero()
+	t.deadline = time.Time{}
+	return armed
+}
+
+// Advance moves the clock to now + step, stopping at the deadline of each
+// armed timer on the way to run its function there.
+func (s *fakeTimers) Advance(step time.Duration) {
+	target := s.clk.Now().Add(step)
+	for {
+		var due time.Time
+		var f func()
+		s.mu.Lock()
+		var next *fakeTimer
+		for _, t := range s.all {
+			if !t.deadline.IsZero() && !t.deadline.After(target) && (next == nil || t.deadline.Before(next.deadline)) {
+				next = t
+			}
+		}
+		if next != nil {
+			due, f = next.deadline, next.f
+			next.deadline = time.Time{}
+		}
+		s.mu.Unlock()
+		if f == nil {
+			break
+		}
+		clkAdvanceTo(s.clk, due)
+		f()
+	}
+	clkAdvanceTo(s.clk, target)
+}
+
+// clkAdvanceTo moves the fake clock to t when that is ahead of it.
+func clkAdvanceTo(clk *fakeClock, t time.Time) {
+	if d := t.Sub(clk.Now()); d > 0 {
+		clk.Advance(d)
+	}
+}
+
+// dlUseTimers gives d the clock and the timer source of src: a test that
+// drives the keepalive timer on fake time sets both before bind.
+func dlUseTimers(d *downlink, src *fakeTimers) {
+	d.mu.Lock()
+	d.now = src.clk.Now
+	d.after = src.afterFunc
+	d.mu.Unlock()
+}
+
+// dlTimedWriter is the streamWriter of the keepalive period test: it
+// records the clock time of every Write and then moves the clock on by
+// latency, as a real write and flush take time on the clock — the
+// downlink records a PING at the end of its write, a hair after the moment
+// its timer fired. Used from one goroutine, like the test that drives it.
+type dlTimedWriter struct {
+	clk     *fakeClock
+	latency time.Duration
+	times   []time.Time
+	writes  [][]byte
+}
+
+func (w *dlTimedWriter) Write(p []byte) (int, error) {
+	w.times = append(w.times, w.clk.Now())
+	w.writes = append(w.writes, bytes.Clone(p))
+	w.clk.Advance(w.latency)
+	return len(p), nil
+}
+
+func (w *dlTimedWriter) Flush() {}
+
+// pingsAfter returns the write times of the PING frames written after the
+// moment from, as durations from it.
+func (w *dlTimedWriter) pingsAfter(t *testing.T, from time.Time) []time.Duration {
+	t.Helper()
+	var pings []time.Duration
+	for i, f := range dlDecode(t, w.writes) {
+		if f.PING && w.times[i].After(from) {
+			pings = append(pings, w.times[i].Sub(from))
+		}
+	}
+	return pings
+}
+
+// dlAssertPingPeriod wants a PING at ka, 2ka, 3ka... after the write that
+// started the idle period — n of them over the span — each within
+// minTimerTick of its mark, none before ka and no two further apart than ka
+// + minTimerTick.
+func dlAssertPingPeriod(t *testing.T, pings []time.Duration, ka time.Duration, n int) {
+	t.Helper()
+	if len(pings) != n {
+		t.Errorf("%d PING(s) %v, want %d at %v apart", len(pings), pings, n, ka)
+	}
+	for i, at := range pings {
+		want := time.Duration(i+1) * ka
+		if at < ka || at-want < -minTimerTick || at-want > minTimerTick {
+			t.Errorf("PING %d came %v after the last write, want %v within %v", i+1, at, want, minTimerTick)
+		}
+		if i > 0 && at-pings[i-1] > ka+minTimerTick {
+			t.Errorf("PING %d follows the previous one by %v, want at most %v", i+1, at-pings[i-1], ka+minTimerTick)
+		}
+	}
+}
+
+// TestDownlinkKeepalivePeriod drives the keepalive of an idle bound stream
+// through the timer source for 110 s of fake time, a second at a time, and
+// wants a PING at every keepalive after the last write: at 20, 40, 60, 80
+// and 100 s, each within minTimerTick, and none two further apart than
+// keepalive + minTimerTick — whatever the phase of anything: a ticker at
+// half the interval skips the tick that lands keepalive minus a hair after
+// a PING, since the PING is recorded at the end of its write, and locks the
+// period at one and a half intervals. The stream here takes a millisecond
+// per write on the clock, which is that hair.
+func TestDownlinkKeepalivePeriod(t *testing.T) {
+	ka := time.Duration(DefaultStreamKeepaliveSecs) * time.Second
+	const span = 110
+	pings := int(time.Duration(span) * time.Second / ka)
+
+	// Idle from bind on.
+	dead, _, d := dlNew(t, nil)
+	src := newFakeTimers()
+	w := &dlTimedWriter{clk: src.clk, latency: time.Millisecond}
+	dlUseTimers(d, src)
+	if err := d.bind(w); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	bind := src.clk.Now()
+	for sec := 0; sec < span; sec++ {
+		src.Advance(time.Second)
+	}
+	dlAssertPingPeriod(t, w.pingsAfter(t, bind), ka, pings)
+	if n := dead.count(); n != 0 {
+		t.Errorf("onDead was called %d time(s) on an idle live downlink, want 0", n)
+	}
+
+	// A late GET: the idle clock starts at bind, not at the SYN.
+	_, _, d2 := dlNew(t, nil)
+	src2 := newFakeTimers()
+	w2 := &dlTimedWriter{clk: src2.clk, latency: time.Millisecond}
+	dlUseTimers(d2, src2)
+	src2.Advance(9*time.Second + 500*time.Millisecond)
+	if err := d2.bind(w2); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	bind2 := src2.clk.Now()
+	for sec := 0; sec < span; sec++ {
+		src2.Advance(time.Second)
+	}
+	dlAssertPingPeriod(t, w2.pingsAfter(t, bind2), ka, pings)
+
+	// A frame at 15 s is a write: the next PING is due at 35 s, not 20.
+	_, _, d3 := dlNew(t, nil)
+	src3 := newFakeTimers()
+	w3 := &dlTimedWriter{clk: src3.clk, latency: time.Millisecond}
+	dlUseTimers(d3, src3)
+	if err := d3.bind(w3); err != nil {
+		t.Fatalf("bind: %v", err)
+	}
+	for sec := 0; sec < 15; sec++ {
+		src3.Advance(time.Second)
+	}
+	if pings := w3.pingsAfter(t, time.Time{}); len(pings) != 0 {
+		t.Fatalf("%d PING(s) %v before the frame at 15 s, want none", len(pings), pings)
+	}
+	if err := d3.Send(context.Background(), []*Frame{dlData(0, 10)}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	data := len(w3.writes) - 1
+	if frames := dlDecode(t, w3.writes); frames[data].PING {
+		t.Fatal("the frame at 15 s is a PING")
+	}
+	for sec := 0; sec < span; sec++ {
+		src3.Advance(time.Second)
+	}
+	dlAssertPingPeriod(t, w3.pingsAfter(t, w3.times[data]), ka, pings)
+}
+
 func TestDownlinkCloseClosesChan(t *testing.T) {
 	dead, w, d := dlNew(t, nil)
 	dlAssertOpen(t, d, "new")

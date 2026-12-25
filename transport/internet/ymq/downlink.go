@@ -56,15 +56,29 @@ type streamWriter interface {
 	Flush()
 }
 
+// afterFuncTimer is the handle of the keepalive timer: Reset reschedules
+// its function, Stop cancels it. time.AfterFunc returns one.
+type afterFuncTimer interface {
+	Reset(time.Duration) bool
+	Stop() bool
+}
+
+// afterFunc schedules f to run after d: time.AfterFunc in production, a
+// test clock's — which runs f when advanced past the deadline — in tests.
+type afterFunc func(d time.Duration, f func()) afterFuncTimer
+
+// realAfterFunc is time.AfterFunc behind the downlink's timer seam.
+var realAfterFunc afterFunc = func(d time.Duration, f func()) afterFuncTimer { return time.AfterFunc(d, f) }
+
 // downlink is the download stream of one hybrid server conn, and the conn's
 // SendFunc. Frames handed to Send before bind are encoded and held in
 // order, within holdCap and for at most bindBy; bind attaches the client's
 // stream once and the held frames go out first, then every frame is written
 // through under mu and flushed. A write error kills the stream and, through
-// onDead, the conn. While live and idle the keepalive writes a PING
-// straight to the stream: the client sees that the stream is alive and its
-// conn answers a PONG, which keeps the server conn's idle timer from
-// closing the conn.
+// onDead, the conn. While live the keepalive timer writes a PING straight
+// to the stream one keepalive after the last write: the client sees that
+// the stream is alive and its conn answers a PONG, which keeps the server
+// conn's idle timer from closing the conn.
 type downlink struct {
 	id     [16]byte
 	onDead func(error)
@@ -78,10 +92,15 @@ type downlink struct {
 
 	// mu guards everything below, including the writer: one write at a
 	// time, in frame order, whichever goroutine sends.
-	mu        sync.Mutex
-	now       func() time.Time // the clock, read and replaced under mu
-	writer    streamWriter     // set at bind
-	live      atomic.Bool      // bound and not dead; written under mu, read by bound() without it
+	mu     sync.Mutex
+	now    func() time.Time // the clock, read and replaced under mu
+	after  afterFunc        // the keepalive timer's source, replaced under mu by tests
+	writer streamWriter     // set at bind
+	// kaTimer is the keepalive timer while bound and alive: armed for
+	// lastWrite + keepalive, re-armed by every write and every PING, stopped
+	// at death. nil before bind.
+	kaTimer   afterFuncTimer
+	live      atomic.Bool // bound and not dead; written under mu, read by bound() without it
 	dead      bool
 	deadErr   error
 	held      [][]byte // encoded frames in arrival order, before bind
@@ -106,6 +125,7 @@ func newDownlink(id [16]byte, cfg *Config, onDead func(error), logCtx context.Co
 		keepalive: time.Duration(cfg.GetStreamKeepaliveSecsOrDefault()) * time.Second,
 		closedCh:  make(chan struct{}),
 		now:       time.Now,
+		after:     realAfterFunc,
 	}
 	go d.timers()
 	return d
@@ -214,8 +234,10 @@ func (d *downlink) bound() bool {
 	return d.live.Load()
 }
 
-// timers runs the bind timeout and the keepalive, each checked at half its
-// interval, until the downlink is over.
+// timers runs the bind timeout, checked at half its interval, until the
+// downlink is over. The keepalive is not ticked here: its timer is armed
+// for lastWrite + keepalive by the writes themselves, so a PING lands one
+// keepalive after the last frame whatever the phase.
 func (d *downlink) timers() {
 	holdTick := d.bindBy / 2
 	if holdTick < minTimerTick {
@@ -223,20 +245,12 @@ func (d *downlink) timers() {
 	}
 	hold := time.NewTicker(holdTick)
 	defer hold.Stop()
-	kaTick := d.keepalive / 2
-	if kaTick < minTimerTick {
-		kaTick = minTimerTick
-	}
-	ka := time.NewTicker(kaTick)
-	defer ka.Stop()
 	for {
 		select {
 		case <-d.closedCh:
 			return
 		case <-hold.C:
 			d.checkBindTimeout()
-		case <-ka.C:
-			d.checkKeepalive()
 		}
 	}
 }
@@ -256,28 +270,48 @@ func (d *downlink) checkBindTimeout() {
 	d.onDead(err)
 }
 
-// checkKeepalive writes a PING to the stream when it has been live and
-// idle for keepalive. The PING goes straight to the writer, never into the
-// hold, so nothing is sent before bind. Tests call it directly after moving
-// the fake clock.
+// checkKeepalive is what the keepalive timer runs: a PING goes to the
+// stream when it has been live and idle for keepalive — straight to the
+// writer, never into the hold, so nothing is sent before bind. Every run
+// ends with the timer re-armed for lastWrite + keepalive, after the PING's
+// own write or as is when the stream was not idle for keepalive yet. Tests
+// call it directly after moving the fake clock.
 func (d *downlink) checkKeepalive() {
 	d.mu.Lock()
-	if !d.live.Load() || d.now().Sub(d.lastWrite) < d.keepalive {
+	if !d.live.Load() {
 		d.mu.Unlock()
 		return
 	}
-	ping, err := EncodeBinary(&Frame{PING: true, Dir: DirServerToClient, ConnID: d.id})
-	if err != nil {
-		// Unreachable for an empty control frame; the next tick tries again.
-		errors.LogDebug(d.logCtx, "ymq: failed to encode a keepalive PING: ", err)
-		d.mu.Unlock()
-		return
+	var err error
+	if d.now().Sub(d.lastWrite) >= d.keepalive {
+		ping, encErr := EncodeBinary(&Frame{PING: true, Dir: DirServerToClient, ConnID: d.id})
+		if encErr != nil {
+			// Unreachable for an empty control frame; try again after an interval.
+			errors.LogDebug(d.logCtx, "ymq: failed to encode a keepalive PING: ", encErr)
+			d.kaTimer.Reset(d.keepalive)
+		} else {
+			err = d.writeLocked([][]byte{ping})
+		}
+	} else {
+		d.armKeepaliveLocked()
 	}
-	err = d.writeLocked([][]byte{ping})
 	d.mu.Unlock()
 	if err != nil {
 		d.onDead(err)
 	}
+}
+
+// armKeepaliveLocked arms the keepalive timer for lastWrite + keepalive:
+// the PING is due exactly then, whatever wrote last. The first arm is
+// bind's; every write and every PING re-arms it. Called with mu held, only
+// while bound and alive.
+func (d *downlink) armKeepaliveLocked() {
+	delay := d.lastWrite.Add(d.keepalive).Sub(d.now())
+	if d.kaTimer == nil {
+		d.kaTimer = d.after(delay, d.checkKeepalive)
+		return
+	}
+	d.kaTimer.Reset(delay)
 }
 
 // holdLocked keeps encoded frames in order before bind. Over the cap the
@@ -314,6 +348,7 @@ func (d *downlink) writeLocked(msgs [][]byte) error {
 		d.writer.Flush()
 	}
 	d.lastWrite = d.now()
+	d.armKeepaliveLocked()
 	return nil
 }
 
@@ -326,6 +361,9 @@ func (d *downlink) dieLocked(cause error) {
 	d.live.Store(false)
 	d.deadErr = cause
 	d.held, d.heldLen, d.heldSince = nil, 0, time.Time{}
+	if d.kaTimer != nil {
+		d.kaTimer.Stop()
+	}
 	errors.LogDebug(d.logCtx, "ymq: download stream of conn ", connIDTag(d.id), " died: ", cause)
 	close(d.closedCh)
 }
